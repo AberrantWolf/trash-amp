@@ -60,6 +60,10 @@ impl MediaResolver for ResolverRegistry {
             resolver.cancel();
         }
     }
+    fn connection_lost(&self, track: &Track) -> bool {
+        self.provider(track)
+            .is_ok_and(|resolver| resolver.connection_lost(track))
+    }
 }
 
 macro_rules! decoder {

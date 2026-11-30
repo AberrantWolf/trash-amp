@@ -1646,6 +1646,7 @@ impl Adapter {
 }
 impl amp_audio::MediaResolver for Adapter {
     fn resolve(&self, track: &Track) -> Result<amp_audio::ByteSource> {
+        playback::record_connection(false);
         let remote = parse_remote(track)?;
         let cancellation = self.media_cancellation(remote.key);
         if let Some(record) = self.retained_download(&remote)? {
@@ -1687,10 +1688,24 @@ impl amp_audio::MediaResolver for Adapter {
         else {
             bail!("Track is preparing or unavailable")
         };
-        let reader =
-            client.media_reader(remote.item, *representation_id, *file_index, cancellation)?;
+        let reader = client
+            .media_reader(
+                remote.item,
+                *representation_id,
+                *file_index,
+                cancellation.clone(),
+            )
+            .map_err(anyhow::Error::from)
+            .inspect_err(|error| {
+                playback::record_connection(
+                    !cancellation.is_cancelled() && playback::is_connection_error(error),
+                )
+            })?;
         Ok(amp_audio::ByteSource::new(
-            reader,
+            RecordedReader {
+                reader,
+                cancellation,
+            },
             media_hint(Some(length.0), &audio.state),
         ))
     }
@@ -1702,6 +1717,7 @@ impl amp_audio::MediaResolver for Adapter {
         track: &Track,
         position: std::time::Duration,
     ) -> Result<amp_audio::MediaInput> {
+        playback::record_connection(false);
         let remote = parse_remote(track)?;
         if self.retained_download(&remote)?.is_none()
             && let Some(input) = self.open_stream(&remote, self.playback_format()?, position)?
@@ -1714,6 +1730,40 @@ impl amp_audio::MediaResolver for Adapter {
         for (_, token) in self.media.lock().unwrap().drain(..) {
             token.cancel()
         }
+    }
+    fn connection_lost(&self, _track: &Track) -> bool {
+        playback::connection_lost()
+    }
+}
+
+/// Records each outcome of collector-client's range reader for
+/// [`amp_audio::MediaResolver::connection_lost`]; its own retries stay in place.
+struct RecordedReader<R> {
+    reader: R,
+    cancellation: MediaCancellation,
+}
+impl<R> RecordedReader<R> {
+    fn record<T>(&self, result: std::io::Result<T>) -> std::io::Result<T> {
+        playback::record_connection(
+            !self.cancellation.is_cancelled()
+                && result
+                    .as_ref()
+                    .err()
+                    .is_some_and(playback::io_connection_error),
+        );
+        result
+    }
+}
+impl<R: Read> Read for RecordedReader<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let result = self.reader.read(bytes);
+        self.record(result)
+    }
+}
+impl<R: std::io::Seek> std::io::Seek for RecordedReader<R> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        let result = self.reader.seek(position);
+        self.record(result)
     }
 }
 

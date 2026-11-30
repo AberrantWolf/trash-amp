@@ -3,10 +3,108 @@ use amp_audio::{ByteSource, MediaHint, MediaInput, StreamDecoder, StreamFormat};
 use amp_core::Availability;
 use reqwest::{StatusCode, Url, header};
 use std::{
+    cell::Cell,
     future::Future,
     io::{self, Seek, SeekFrom},
     time::Duration,
 };
+
+/// How long Collector may take to answer a request. Live encodes that start
+/// mid-track can need a while before their first byte.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an audio body may stall between chunks. Mobile handoffs silently
+/// kill TCP connections, so a stall is detected and reconnected well before the
+/// 15-second mobile read-ahead runs out; a slow but live body keeps going.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+thread_local! {
+    /// Outcome of this thread's latest playback I/O. Decoding runs on one worker
+    /// thread, so the audio worker can ask why the read it just made failed even
+    /// after decoders have flattened the error into their own types.
+    static CONNECTION_LOST: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn connection_lost() -> bool {
+    CONNECTION_LOST.get()
+}
+
+pub(super) fn record_connection(lost: bool) {
+    CONNECTION_LOST.set(lost);
+}
+
+/// Statuses that a gateway, overloaded server or rate limit returns briefly.
+fn transient_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+pub(super) fn io_connection_error(error: &io::Error) -> bool {
+    let mut inner = error
+        .get_ref()
+        .map(|inner| inner as &(dyn std::error::Error + 'static));
+    while let Some(cause) = inner {
+        if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+            return reqwest_connection_error(error);
+        }
+        if cause.is::<tokio::time::error::Elapsed>() {
+            return true;
+        }
+        inner = cause.source();
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NetworkDown
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::UnexpectedEof => true,
+        // collector-client reports failed sends/reads with these messages and
+        // treats them as a network change itself (media.rs `RangeReader::fetch`).
+        io::ErrorKind::Other => {
+            let message = error.to_string();
+            message == "media range request failed" || message == "media read failed"
+        }
+        _ => false,
+    }
+}
+
+fn reqwest_connection_error(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        || error.is_timeout()
+        || error.is_request()
+        || error.is_body()
+        || error.status().is_some_and(transient_status)
+}
+
+/// Whether a playback failure comes from the connection rather than the media,
+/// so the same position should be reopened instead of skipping the track.
+pub(super) fn is_connection_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+            reqwest_connection_error(error)
+        } else if let Some(error) = cause.downcast_ref::<io::Error>() {
+            io_connection_error(error)
+        } else if let Some(error) = cause.downcast_ref::<ids::Error>() {
+            match error {
+                ids::Error::RateLimited(_) | ids::Error::CatalogBusy => true,
+                ids::Error::Unavailable(message) => message == "media metadata request failed",
+                _ => false,
+            }
+        } else {
+            cause.is::<tokio::time::error::Elapsed>()
+        }
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,14 +151,17 @@ impl Adapter {
             .build()?;
         let cancellation = self.media_cancellation(remote.key);
         let result = runtime.block_on(cancellable(&cancellation, async {
-            let routes = client
-                .get(client.api_url("api/v1/playback/routes")?)?
-                .send()
-                .await?;
+            let routes = respond(async {
+                Ok(client
+                    .get(client.api_url("api/v1/playback/routes")?)?
+                    .send()
+                    .await?)
+            })
+            .await?;
             if routes.status() == StatusCode::NOT_FOUND && saved {
                 return Ok(None);
             }
-            let descriptor = playback_descriptor(routes, remote.key).await?;
+            let descriptor = respond(playback_descriptor(routes, remote.key)).await?;
             if !descriptor.remote_media_allowed {
                 if saved {
                     return Ok(None);
@@ -96,12 +197,9 @@ impl Adapter {
                 }
             }
             // Keep the enrolled client's TLS, credential scope and redirect policy.
-            // Each body read has its own timeout.
-            let response = client
-                .get(url.clone())?
-                .timeout(Duration::MAX)
-                .send()
-                .await?;
+            // Each body read has its own idle timeout.
+            let request = client.get(url.clone())?.timeout(Duration::MAX);
+            let response = respond(async { Ok(request.send().await?) }).await?;
             // Older servers either lack this endpoint or reject the mode query.
             // Application errors on the current route use Collector's JSON envelope.
             let content_type = header_text(response.headers(), header::CONTENT_TYPE);
@@ -260,9 +358,10 @@ impl Read for HttpStream {
             let chunk = self
                 .connection
                 .runtime
-                .block_on(cancellable(&self.connection.cancellation, async {
-                    Ok(self.response.chunk().await?)
-                }))
+                .block_on(cancellable(
+                    &self.connection.cancellation,
+                    idle(async { Ok(self.response.chunk().await?) }),
+                ))
                 .map_err(io::Error::other)?;
             let Some(chunk) = chunk else { return Ok(0) };
             self.chunk = Some(io::Cursor::new(chunk));
@@ -329,13 +428,15 @@ impl HttpFile {
             .connection
             .runtime
             .block_on(cancellable(&self.connection.cancellation, async {
-                let mut response = self
+                let request = self
                     .client
                     .get(self.url.clone())?
                     .header(header::RANGE, format!("bytes={start}-{end}"))
-                    .header(header::IF_RANGE, &self.etag)
-                    .send()
-                    .await?;
+                    .header(header::IF_RANGE, &self.etag);
+                let mut response = respond(async { Ok(request.send().await?) }).await?;
+                if transient_status(response.status()) {
+                    response.error_for_status_ref()?;
+                }
                 anyhow::ensure!(
                     response.status() == StatusCode::PARTIAL_CONTENT
                         && header_text(response.headers(), header::CONTENT_RANGE)
@@ -346,11 +447,19 @@ impl HttpFile {
                     response.status()
                 );
                 let mut bytes = Vec::with_capacity(wanted);
-                while let Some(chunk) = response.chunk().await? {
+                // A slow but live connection keeps going; only a stall times out.
+                while let Some(chunk) = idle(async { Ok(response.chunk().await?) }).await? {
                     anyhow::ensure!(chunk.len() <= wanted - bytes.len(), "Oversized audio range");
                     bytes.extend_from_slice(&chunk);
                 }
-                anyhow::ensure!(bytes.len() == wanted, "Truncated audio range");
+                if bytes.len() != wanted {
+                    // The server ended the body early: the connection, not the file.
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Truncated audio range",
+                    )
+                    .into());
+                }
                 Ok(bytes)
             }))
             .map_err(io::Error::other)?;
@@ -359,18 +468,36 @@ impl HttpFile {
     }
 }
 
+async fn respond<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(RESPONSE_TIMEOUT, work)
+        .await
+        .context("Collector did not respond")?
+}
+
+async fn idle<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(IDLE_TIMEOUT, work)
+        .await
+        .context("Collector stopped sending audio")?
+}
+
+/// Runs playback network work until it finishes or playback is cancelled, and
+/// records whether a failure was a lost connection (see [`connection_lost`]).
 async fn cancellable<T>(
     cancellation: &MediaCancellation,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(30), work) => result.context("Collector playback timed out")?,
+    let result = tokio::select! {
+        result = work => result,
         () = async {
             while !cancellation.is_cancelled() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        } => bail!("Playback cancelled"),
-    }
+        } => Err(anyhow::anyhow!("Playback cancelled")),
+    };
+    record_connection(
+        !cancellation.is_cancelled() && result.as_ref().err().is_some_and(is_connection_error),
+    );
+    result
 }
 
 #[cfg(test)]
@@ -378,6 +505,73 @@ mod tests {
     use super::*;
     use amp_audio::FramePosition;
     use junk_libs_audio::AudioDecoder;
+
+    #[test]
+    fn connection_failures_are_told_apart_from_unreadable_media() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Nothing listens on port 1, so this is a real connect failure.
+        let refused = runtime
+            .block_on(reqwest::Client::new().get("http://127.0.0.1:1/").send())
+            .unwrap_err();
+        assert!(is_connection_error(&refused.into()));
+        let stalled = runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(1), std::future::pending::<()>()).await
+            })
+            .unwrap_err();
+        assert!(is_connection_error(
+            &anyhow::Error::new(stalled).context("Collector stopped responding")
+        ));
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::UnexpectedEof] {
+            let error = io::Error::new(kind, "dropped");
+            assert!(io_connection_error(&error));
+            // Decoders and readers wrap the I/O error before it reaches the worker.
+            assert!(is_connection_error(
+                &anyhow::Error::new(error).context("decode failed")
+            ));
+        }
+        assert!(io_connection_error(&io::Error::other("media read failed")));
+        assert!(!io_connection_error(&io::Error::other("unsupported codec")));
+        assert!(!io_connection_error(&io::Error::from(
+            io::ErrorKind::InvalidData
+        )));
+        assert!(!is_connection_error(&anyhow::anyhow!(
+            "Collector returned an unexpected playback format"
+        )));
+        assert!(!is_connection_error(&ids::Error::NotFound.into()));
+        assert!(is_connection_error(&ids::Error::CatalogBusy.into()));
+    }
+
+    #[test]
+    fn playback_requests_record_why_they_failed_and_clear_on_success() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancellation = MediaCancellation::default();
+        let lost = runtime.block_on(cancellable(&cancellation, async {
+            Err::<(), _>(io::Error::from(io::ErrorKind::ConnectionReset).into())
+        }));
+        assert!(lost.is_err() && connection_lost());
+        runtime
+            .block_on(cancellable(&cancellation, async { Ok(()) }))
+            .unwrap();
+        assert!(!connection_lost());
+        let broken = runtime.block_on(cancellable(&cancellation, async {
+            Err::<(), _>(anyhow::anyhow!("Unexpected Ogg Opus stream"))
+        }));
+        assert!(broken.is_err() && !connection_lost());
+        // Cancelling (skip, seek, queue edit) is never a lost connection.
+        cancellation.cancel();
+        let cancelled = runtime.block_on(cancellable(
+            &cancellation,
+            std::future::pending::<Result<()>>(),
+        ));
+        assert!(cancelled.is_err() && !connection_lost());
+    }
 
     #[test]
     fn original_ogg_vorbis_and_opus_decode_and_seek_from_their_headers() {

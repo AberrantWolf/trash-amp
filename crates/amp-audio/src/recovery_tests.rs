@@ -1311,3 +1311,205 @@ fn orchestration_pause_lease_preserves_pcm_until_ordered_pause_is_installed() {
     wait(|| harness.player.snapshot().playing);
     assert_eq!(session.render(1)[0], 7.0 / 32_768.0);
 }
+
+/// Scripted network provider: each open either fails or yields a reader that
+/// may drop its connection at a frame. Samples encode their own frame index.
+struct FlakyResolver {
+    total: u64,
+    /// Per open, in order: `Err(lost)` fails, `Ok(Some(frame))` drops at that frame.
+    script: Mutex<VecDeque<std::result::Result<Option<u64>, bool>>>,
+    lost: AtomicBool,
+    opens: Mutex<Vec<Duration>>,
+}
+impl FlakyResolver {
+    fn new(total: u64, script: Vec<std::result::Result<Option<u64>, bool>>) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            script: Mutex::new(script.into()),
+            lost: AtomicBool::new(false),
+            opens: Mutex::default(),
+        })
+    }
+}
+struct FlakyReader {
+    resolver: Arc<FlakyResolver>,
+    frame: u64,
+    drop_at: Option<u64>,
+}
+impl PcmReader for FlakyReader {
+    fn format(&self) -> PcmFormat {
+        PcmFormat::new(44100, 1).unwrap()
+    }
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.resolver.total)
+    }
+    fn seek_exact(&mut self, frame: FramePosition) -> Result<()> {
+        self.frame = frame.0;
+        Ok(())
+    }
+    fn read_frames(&mut self, max: usize) -> Result<Option<PcmChunk>> {
+        if self.drop_at.is_some_and(|at| self.frame >= at) {
+            self.resolver.lost.store(true, Ordering::Release);
+            bail!("connection reset");
+        }
+        self.resolver.lost.store(false, Ordering::Release);
+        let end = self
+            .drop_at
+            .unwrap_or(self.resolver.total)
+            .min(self.resolver.total);
+        if self.frame >= end {
+            return Ok(None);
+        }
+        let count = max.min((end - self.frame) as usize);
+        let samples = (self.frame..self.frame + count as u64)
+            .map(|frame| frame as f32 / 65_536.0)
+            .collect();
+        let chunk = PcmChunk::new(self.format(), FramePosition(self.frame), samples)?;
+        self.frame += count as u64;
+        Ok(Some(chunk))
+    }
+}
+struct FlakyHandle(Arc<FlakyResolver>);
+impl MediaResolver for FlakyHandle {
+    fn resolve(&self, _: &Track) -> Result<ByteSource> {
+        bail!("Decoded input")
+    }
+    fn open_at(&self, _: &Track, position: Duration) -> Result<MediaInput> {
+        self.0.opens.lock().unwrap().push(position);
+        let step = self
+            .0
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(None));
+        match step {
+            Err(lost) => {
+                self.0.lost.store(lost, Ordering::Release);
+                bail!("Collector unreachable")
+            }
+            Ok(drop_at) => {
+                self.0.lost.store(false, Ordering::Release);
+                Ok(MediaInput::Decoded(Box::new(FlakyReader {
+                    resolver: self.0.clone(),
+                    frame: 0,
+                    drop_at,
+                })))
+            }
+        }
+    }
+    fn cancel(&self) {}
+    fn connection_lost(&self, _: &Track) -> bool {
+        self.0.lost.load(Ordering::Acquire)
+    }
+}
+fn managed_track(seconds: f64) -> Track {
+    let (_dir, mut track) = tests::fixture(44100, 1);
+    track.duration_seconds = seconds;
+    track.access = MediaAccess::Managed {
+        provider: "collector".into(),
+        item: "remote".into(),
+    };
+    track
+}
+fn render_all(session: &Session, frames: usize) -> Vec<f32> {
+    let mut samples = Vec::with_capacity(frames * 2);
+    while samples.len() < frames * 2 {
+        let want = (frames - samples.len() / 2).min(1024);
+        session.wait_frames(want);
+        samples.extend(session.render(want));
+    }
+    samples
+}
+
+#[test]
+fn dropped_connection_reopens_at_the_same_frame_instead_of_skipping() {
+    let total = 6_000;
+    // Drops mid-track, then the network is still down for one reopen.
+    let flaky = FlakyResolver::new(total, vec![Ok(Some(2_500)), Err(true), Ok(None)]);
+    let harness = Harness::with_resolver(
+        Some(Device::new("first", 44_100)),
+        None,
+        false,
+        Some(Arc::new(FlakyHandle(flaky.clone()))),
+    );
+    let session = harness.session(0);
+    let sequence = harness.player.play(vec![managed_track(1.0)], 0);
+    let samples = render_all(&session, total as usize);
+    for (frame, pair) in samples.chunks_exact(2).enumerate() {
+        assert_eq!(pair[0], frame as f32 / 65_536.0, "frame {frame}");
+    }
+    let opens = flaky.opens.lock().unwrap().clone();
+    assert_eq!(opens.len(), 3);
+    let resumed = Duration::from_secs_f64(2_500.0 / 44_100.0);
+    assert_eq!(&opens[1..], &[resumed, resumed]);
+    let mut events = vec![];
+    while let Some(event) = harness.player.event() {
+        events.push(event);
+    }
+    assert!(matches!(
+        events.as_slice(),
+        [
+            PlayerEvent::ConnectionLost { sequence: a, index: 0 },
+            PlayerEvent::ConnectionRestored { sequence: b, index: 0 },
+        ] if *a == sequence && *b == sequence
+    ));
+    assert_eq!(harness.player.snapshot().track, 0);
+}
+
+#[test]
+fn unreachable_track_waits_for_the_network_and_next_still_skips_it() {
+    let (_dir, local) = tests::fixture(44_100, 100);
+    // Every open fails with a lost connection until the user presses Next.
+    let flaky = FlakyResolver::new(1_000, vec![Err(true); 64]);
+    let harness = Harness::with_resolver(
+        Some(Device::new("first", 44_100)),
+        None,
+        false,
+        Some(Arc::new(FlakyHandle(flaky.clone()))),
+    );
+    let session = harness.session(0);
+    harness.player.play(vec![managed_track(1.0), local], 0);
+    wait(|| flaky.opens.lock().unwrap().len() >= 3);
+    let snapshot = harness.player.snapshot();
+    assert!(snapshot.playing, "Waiting for the network is not a pause");
+    assert_eq!(snapshot.track, 0, "A lost connection never skips the track");
+    assert!(matches!(
+        harness.player.event(),
+        Some(PlayerEvent::ConnectionLost { index: 0, .. })
+    ));
+    assert!(
+        harness.player.event().is_none(),
+        "Lost is reported once per outage"
+    );
+    // Backoff: 0.5s, then 1s, so a third attempt needs at least 1.5s.
+    let opens = flaky.opens.lock().unwrap().len();
+    assert!(opens <= 4, "Reopens back off ({opens} attempts)");
+    harness.player.next();
+    session.wait_frames(100);
+    let samples = session.render(100);
+    assert_eq!(samples[2], 1.0 / 32_768.0);
+    assert_eq!(harness.player.snapshot().track, 1);
+}
+
+#[test]
+fn broken_network_media_is_still_skipped() {
+    let (_dir, local) = tests::fixture(44_100, 100);
+    // The provider read fails for a reason other than the connection.
+    let flaky = FlakyResolver::new(1_000, vec![Err(false)]);
+    let harness = Harness::with_resolver(
+        Some(Device::new("first", 44_100)),
+        None,
+        false,
+        Some(Arc::new(FlakyHandle(flaky.clone()))),
+    );
+    let session = harness.session(0);
+    let sequence = harness.player.play(vec![managed_track(1.0), local], 0);
+    session.wait_frames(100);
+    assert!(matches!(
+        harness.player.event(),
+        Some(PlayerEvent::TrackUnplayable { sequence: s, index: 0, .. }) if s == sequence
+    ));
+    session.render(100);
+    assert_eq!(harness.player.snapshot().track, 1);
+}

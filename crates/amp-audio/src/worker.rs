@@ -5,6 +5,45 @@ use std::time::{Duration, Instant};
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// First reopen after a dropped connection; a cell handoff often recovers at once.
+const RECONNECT_FIRST: Duration = Duration::from_millis(500);
+const RECONNECT_MAX: Duration = Duration::from_secs(8);
+
+/// A track whose connection dropped, waiting to reopen at the same frame.
+struct Reconnect {
+    track: usize,
+    at: Instant,
+    delay: Duration,
+}
+
+/// Network loss is retried in place; only unreadable media skips to the next track.
+fn connection_lost(resolver: Option<&dyn MediaResolver>, track: &Track) -> bool {
+    matches!(track.access, MediaAccess::Managed { .. })
+        && resolver.is_some_and(|resolver| resolver.connection_lost(track))
+}
+
+fn schedule_reconnect(
+    reconnect: &mut Option<Reconnect>,
+    track: usize,
+    shared: &Shared,
+    errors: &mpsc::Sender<PlayerEvent>,
+) {
+    let delay = match reconnect.as_ref().filter(|r| r.track == track) {
+        Some(previous) => (previous.delay * 2).min(RECONNECT_MAX),
+        None => {
+            let _ = errors.send(PlayerEvent::ConnectionLost {
+                sequence: shared.sequence.load(Ordering::Acquire),
+                index: track,
+            });
+            RECONNECT_FIRST
+        }
+    };
+    *reconnect = Some(Reconnect {
+        track,
+        at: Instant::now() + delay,
+        delay,
+    });
+}
 
 pub(super) fn run<B: Backend>(
     rx: mpsc::Receiver<Command>,
@@ -37,6 +76,7 @@ pub(super) fn run<B: Backend>(
     // without sharing its consumer or adding locks/work to the render callback.
     let mut resume_buffer = VecDeque::<Frame>::new();
     let mut paused_output = false;
+    let mut reconnect: Option<Reconnect> = None;
     while !shared.shutdown.load(Ordering::Relaxed) {
         let now = Instant::now();
         let lost = output.as_ref().is_some_and(|current| {
@@ -317,6 +357,7 @@ pub(super) fn run<B: Backend>(
             }
             if reset {
                 completed = false;
+                reconnect = None;
                 resume_buffer.clear();
                 paused_output = false;
                 generation += 1;
@@ -417,6 +458,18 @@ pub(super) fn run<B: Backend>(
             && reader.is_none()
             && pending.is_none()
         {
+            if let Some(wait) = reconnect.as_ref().filter(|r| r.track == index)
+                && let Some(remaining) = wait.at.checked_duration_since(Instant::now())
+            {
+                // Keep taking commands (Next, seek, pause) and watching the
+                // output while the network is away; buffered audio keeps playing.
+                match rx.recv_timeout(remaining.min(RETRY_INTERVAL)) {
+                    Ok(command) => queued_command = Some(command),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                continue;
+            }
             if let Some(track) = tracks.get(index) {
                 reader_revision = input_revision;
                 match Converted::new(track, position, rate, resolver.as_deref()) {
@@ -441,6 +494,11 @@ pub(super) fn run<B: Backend>(
                             }
                             continue;
                         }
+                        if connection_lost(resolver.as_deref(), track) {
+                            schedule_reconnect(&mut reconnect, index, &shared, &errors);
+                            continue;
+                        }
+                        reconnect = None;
                         if !failed_tracks.contains(&track.id) {
                             failed_tracks.push(track.id.clone());
                         }
@@ -475,6 +533,14 @@ pub(super) fn run<B: Backend>(
         {
             match r.next() {
                 Ok(Some(samples)) => {
+                    // A reopen only counts once audio flows again, so a flapping
+                    // connection keeps backing off instead of restarting at once.
+                    if reconnect.take().is_some() {
+                        let _ = errors.send(PlayerEvent::ConnectionRestored {
+                            sequence: shared.sequence.load(Ordering::Acquire),
+                            index,
+                        });
+                    }
                     pending = Some(Frame {
                         samples,
                         generation,
@@ -487,6 +553,7 @@ pub(super) fn run<B: Backend>(
                     index += 1;
                     position = 0;
                     reader = None;
+                    reconnect = None;
                 }
                 Err(e) => {
                     if shared.shutdown.load(Ordering::Acquire) {
@@ -498,6 +565,16 @@ pub(super) fn run<B: Backend>(
                         if queued_command.is_none() {
                             return;
                         }
+                        continue;
+                    }
+                    if tracks
+                        .get(index)
+                        .is_some_and(|track| connection_lost(resolver.as_deref(), track))
+                    {
+                        // `position` is the next undelivered frame, so the
+                        // reopened input continues exactly where this one stopped.
+                        reader = None;
+                        schedule_reconnect(&mut reconnect, index, &shared, &errors);
                         continue;
                     }
                     if let Some(track) = tracks.get(index)
