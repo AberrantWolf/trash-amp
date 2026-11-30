@@ -119,6 +119,17 @@ pub enum PlayerEvent {
         index: usize,
         reason: String,
     },
+    /// The track's connection dropped. Playback waits and reopens it at the
+    /// same frame instead of skipping; Next still moves on.
+    ConnectionLost {
+        sequence: u64,
+        index: usize,
+    },
+    /// A track that reported `ConnectionLost` is decoding again.
+    ConnectionRestored {
+        sequence: u64,
+        index: usize,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -161,6 +172,12 @@ pub trait MediaResolver: Send + Sync {
         self.open(track)
     }
     fn cancel(&self);
+    /// Whether this thread's most recent provider I/O failed because the
+    /// connection dropped or timed out, as opposed to unreadable media. The
+    /// worker reopens such tracks at the same frame once the network returns.
+    fn connection_lost(&self, _track: &Track) -> bool {
+        false
+    }
 }
 /// Acquiring a guard stops rendering until it is dropped. Application owners
 /// retain it while a Pause command waits behind blocking queue edits.
@@ -355,7 +372,10 @@ impl Player {
                     return Some(error);
                 }
                 PlayerEvent::TrackUnplayable { reason, .. } => return Some(reason),
-                PlayerEvent::OutputRecovered | PlayerEvent::TrackPlayable { .. } => {}
+                PlayerEvent::OutputRecovered
+                | PlayerEvent::TrackPlayable { .. }
+                | PlayerEvent::ConnectionLost { .. }
+                | PlayerEvent::ConnectionRestored { .. } => {}
             }
         }
         None

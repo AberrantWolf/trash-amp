@@ -976,6 +976,24 @@ impl Worker {
                         self.queue_dirty = true;
                         message
                     }
+                    PlayerEvent::ConnectionLost { sequence, index } => {
+                        if sequence != self.expected_sequence {
+                            continue;
+                        }
+                        let Some(track) = self.queue.sequence.get(index) else {
+                            continue;
+                        };
+                        format!(
+                            "Connection lost. {} will continue when the network is back.",
+                            track.title
+                        )
+                    }
+                    PlayerEvent::ConnectionRestored { sequence, .. } => {
+                        if sequence != self.expected_sequence {
+                            continue;
+                        }
+                        "Connection restored.".into()
+                    }
                     PlayerEvent::OutputRecovered if self.clock.playing => {
                         "Audio output reconnected. Playing.".into()
                     }

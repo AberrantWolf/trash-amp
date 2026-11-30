@@ -50,6 +50,92 @@ pub struct Fixture {
     pub owner: Principal,
     stop: axum_server::Handle<std::net::SocketAddr>,
     task: tokio::task::JoinHandle<()>,
+    /// Present when clients reach the server through [`Network`].
+    pub network: Option<Arc<Network>>,
+}
+
+/// A TCP relay in front of the TLS listener that can drop every connection,
+/// like a phone losing signal. TLS stays end-to-end, so client errors are real.
+pub struct Network {
+    offline: std::sync::atomic::AtomicBool,
+    slow: std::sync::atomic::AtomicBool,
+    connections: Mutex<Vec<tokio::task::AbortHandle>>,
+    accept: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+impl Network {
+    async fn start(target: std::net::SocketAddr) -> (Arc<Self>, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let network = Arc::new(Self {
+            offline: Default::default(),
+            slow: Default::default(),
+            connections: Mutex::default(),
+            accept: Mutex::default(),
+        });
+        let relay = network.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                if relay.offline.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                let task = tokio::spawn(Self::relay(inbound, target, relay.clone()));
+                relay.connections.lock().unwrap().push(task.abort_handle());
+            }
+        });
+        *network.accept.lock().unwrap() = Some(accept);
+        (network, address)
+    }
+    async fn relay(
+        inbound: tokio::net::TcpStream,
+        target: std::net::SocketAddr,
+        network: Arc<Self>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(outbound) = tokio::net::TcpStream::connect(target).await else {
+            return;
+        };
+        let (mut client_read, mut client_write) = inbound.into_split();
+        let (mut server_read, mut server_write) = outbound.into_split();
+        let upload = tokio::io::copy(&mut client_read, &mut server_write);
+        let download = async {
+            let mut buffer = vec![0; 16 * 1024];
+            loop {
+                let count = server_read.read(&mut buffer).await?;
+                if count == 0 {
+                    return client_write.shutdown().await;
+                }
+                client_write.write_all(&buffer[..count]).await?;
+                if network.slow.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let _ = tokio::join!(upload, download);
+    }
+    /// Pace responses so a cut lands mid-body instead of after the kernel
+    /// has already buffered a whole short track.
+    pub fn slow(&self, slow: bool) {
+        self.slow.store(slow, std::sync::atomic::Ordering::Release);
+    }
+    pub fn cut(&self) {
+        self.offline
+            .store(true, std::sync::atomic::Ordering::Release);
+        for connection in self.connections.lock().unwrap().drain(..) {
+            connection.abort();
+        }
+    }
+    pub fn restore(&self) {
+        self.offline
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+impl Drop for Network {
+    fn drop(&mut self) {
+        if let Some(accept) = self.accept.lock().unwrap().take() {
+            accept.abort();
+        }
+        self.cut();
+    }
 }
 struct RemoteFixture {
     _authority: collector_server::remote_media::Runtime,
@@ -82,6 +168,17 @@ impl Fixture {
         remote: bool,
         prepare_flac: bool,
     ) -> Self {
+        Self::with_network(item_id, label, local, public, remote, prepare_flac, false).await
+    }
+    async fn with_network(
+        item_id: ItemId,
+        label: &str,
+        local: bool,
+        public: bool,
+        remote: bool,
+        prepare_flac: bool,
+        proxied: bool,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let store = Arc::new(
             collector_store::Store::open(root.path().join("archive"), root.path().join("state"))
@@ -105,7 +202,13 @@ impl Fixture {
         .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let base = format!("https://{}", listener.local_addr().unwrap());
+        let (network, address) = if proxied {
+            let (network, address) = Network::start(listener.local_addr().unwrap()).await;
+            (Some(network), address)
+        } else {
+            (None, listener.local_addr().unwrap())
+        };
+        let base = format!("https://{address}");
         let pairing = Pairing {
             server_id: store.server_id().unwrap(),
             certificate_sha256: Digest::sha256(pem.as_bytes()).hex,
@@ -364,6 +467,7 @@ impl Fixture {
             owner,
             stop,
             task,
+            network,
         }
     }
     async fn enroll(&self, secrets: &Secrets) -> ConnectionKey {
@@ -1414,4 +1518,77 @@ async fn client_requeries_counts_and_pages_until_pending_details_settle_without_
             .all(|album| album.tracks.is_empty()),
         "retries must remain title-only reads"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_stream_reports_a_cut_connection_and_reopens_where_it_stopped() {
+    use amp_audio::{MediaInput, MediaResolver, PcmReader};
+    use std::time::Duration;
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let item = ItemId::new();
+    // An unprepared disc is encoded live, so it arrives as a sequential stream.
+    let fixture =
+        Fixture::with_network(item, "Driving disc", false, true, false, false, true).await;
+    let network = fixture.network.clone().unwrap();
+    let secrets = Arc::new(Secrets::default());
+    let key = fixture.enroll(&secrets).await;
+    let cache = tempfile::tempdir().unwrap();
+    let adapter = Adapter::with_credentials(cache.path(), secrets).unwrap();
+    refresh_open(&adapter, key).await;
+    let track = adapter
+        .load_album(key, item, &|| false)
+        .await
+        .unwrap()
+        .tracks
+        .remove(0);
+
+    tokio::task::spawn_blocking(move || {
+        let open = |position: Duration| match adapter.open_at(&track, position) {
+            Ok(MediaInput::Streamed(reader)) => Ok(reader),
+            Ok(_) => panic!("Expected a live stream"),
+            Err(error) => Err(error),
+        };
+        let drain = |reader: &mut dyn PcmReader| {
+            let mut frames = 0;
+            while let Some(chunk) = reader.read_frames(1024).unwrap() {
+                frames += chunk.frame_count();
+            }
+            frames
+        };
+        let full = drain(open(Duration::ZERO).unwrap().as_mut());
+        assert!(full > 44_100, "fixture is long enough to cut mid-stream");
+
+        network.slow(true);
+        let mut reader = open(Duration::ZERO).unwrap();
+        let mut played = reader.read_frames(1024).unwrap().unwrap().frame_count();
+        assert!(!adapter.connection_lost(&track));
+        network.cut();
+        let error = loop {
+            match reader.read_frames(1024) {
+                Ok(Some(chunk)) => played += chunk.frame_count(),
+                Ok(None) => panic!("A cut stream must not look like the end of the track"),
+                Err(error) => break error,
+            }
+        };
+        assert!(played < full, "the cut landed mid-stream");
+        assert!(adapter.connection_lost(&track), "{error:#}");
+
+        // Still offline: reopening fails the same recoverable way.
+        let position = Duration::from_secs_f64(played as f64 / 44_100.0);
+        let offline = open(position).err().expect("offline reopen fails");
+        assert!(adapter.connection_lost(&track), "{offline:#}");
+
+        network.slow(false);
+        network.restore();
+        let rest = drain(open(position).unwrap().as_mut());
+        assert!(!adapter.connection_lost(&track));
+        // Collector seeks live encodes by millisecond; allow a couple of ms.
+        assert!(
+            (played + rest).abs_diff(full) <= 100,
+            "resumed {played} + {rest} of {full} frames"
+        );
+    })
+    .await
+    .unwrap();
 }
