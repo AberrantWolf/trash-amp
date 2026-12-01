@@ -88,6 +88,9 @@ impl Controller {
         }
         Self { job, weak, state }
     }
+    pub fn is_active(&self) -> bool {
+        self.job.borrow().is_some()
+    }
     pub fn poll(&self) {
         let Some(ui) = self.weak.upgrade() else {
             return;

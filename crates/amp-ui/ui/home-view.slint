@@ -1,0 +1,136 @@
+import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { IconButton } from "icon-button.slint";
+import { Theme } from "theme.slint";
+
+enum HomeAction { browse, open-folder, refresh-folder, refresh-device, refresh-server, add-server }
+
+export component HomeView inherits Rectangle {
+    in property <bool> wide: true;
+    in property <bool> edge-to-edge;
+    in property <float> text-scale: 1;
+    in property <bool> library-browsable;
+    in property <bool> collector-active;
+    in property <bool> collector-busy;
+    in property <bool> device-library-active;
+    in property <bool> can-open-folder: true;
+    in property <bool> scanning;
+    in property <string> source-status;
+    in property <string> connection-status;
+    in property <[string]> sources;
+    in-out property <int> source-index;
+    in property <[string]> collections;
+    in-out property <int> collection-index;
+    in property <[string]> folder-libraries;
+    in-out property <int> folder-index: -1;
+
+    callback source-changed(int);
+    callback collection-changed(int);
+    callback folder-selected(int);
+    callback open-folder();
+    callback refresh-folder();
+    callback refresh-server();
+    callback music-access-settings();
+    callback browse-library();
+    callback open-settings();
+    callback open-server-settings();
+    callback open-lists();
+
+    private property <HomeAction> home-action: root.library-browsable ? HomeAction.browse
+        : root.collector-active ? HomeAction.refresh-server
+        : root.device-library-active ? HomeAction.refresh-device
+        : root.can-open-folder ? (root.folder-index >= 0 ? HomeAction.refresh-folder : HomeAction.open-folder)
+        : HomeAction.add-server;
+
+    accessible-role: groupbox;
+    accessible-label: "Home page";
+    background: Theme.raised;
+    border-radius: root.edge-to-edge ? 0px : 6px;
+
+    home-scroll := ScrollView {
+        mouse-drag-pan-enabled: true;
+        width: 100%; height: 100%;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, home-content.min-height);
+        home-content := VerticalLayout {
+            x: max(0px, (home-scroll.visible-width - self.width) / 2);
+            width: min(home-scroll.visible-width, 560px);
+            height: home-scroll.content-height;
+            padding: root.wide ? 24px : 16px; spacing: 16px;
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Home"; color: Theme.text; font-size: 27px * root.text-scale; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                IconButton { label: "Settings"; icon: @image-url("icons/settings.svg"); clicked => { root.open-settings(); } }
+            }
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "Source"; color: Theme.text; font-weight: 600; }
+                ComboBox { model: root.sources; current-index <=> root.source-index; accessible-label: "Music source"; min-height: 44px;
+                    selected(i) => { root.source-changed(self.current-index); } }
+            }
+            if root.source-status != "": Text { text: root.source-status; color: Theme.muted; wrap: word-wrap; accessible-label: "Music source status"; }
+            if root.device-library-active: VerticalLayout {
+                spacing: 8px;
+                Text { text: "Music stored on this device"; color: Theme.text; font-weight: 600; }
+                Text { text: "Cloud-only and protected songs are shown but cannot play. Sync or download unprotected music in Music, then refresh."; color: Theme.muted; wrap: word-wrap; }
+                if root.library-browsable: Button { text: root.scanning ? "Refreshing…" : "Refresh music library"; min-height: 44px; enabled: !root.scanning; clicked => { root.refresh-folder(); } }
+                Button { text: "Music access settings"; min-height: 44px; clicked => { root.music-access-settings(); } }
+            }
+            if root.collector-active: VerticalLayout {
+                spacing: 6px;
+                Text { text: "Library"; color: Theme.text; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ComboBox { model: root.collections; current-index <=> root.collection-index; accessible-label: "Music collection"; horizontal-stretch: 1;
+                        selected(i) => { root.collection-changed(self.current-index); } }
+                    if root.library-browsable: IconButton { label: "Refresh"; icon: @image-url("icons/refresh.svg"); enabled: !root.collector-busy; clicked => { root.refresh-server(); } }
+                }
+                Text { text: root.connection-status; color: Theme.muted; wrap: word-wrap; }
+            }
+            if !root.collector-active && !root.device-library-active && root.folder-libraries.length > 0: VerticalLayout {
+                spacing: 6px;
+                Text { text: "Folder library"; color: Theme.text; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ComboBox { model: root.folder-libraries; current-index <=> root.folder-index; accessible-label: "Saved folder library"; horizontal-stretch: 1;
+                        selected(i) => { root.folder-selected(self.current-index); } }
+                    if root.library-browsable: IconButton { label: "Refresh folder"; icon: @image-url("icons/refresh.svg"); enabled: root.folder-index >= 0 && !root.scanning; clicked => { root.refresh-folder(); } }
+                }
+            }
+            if !root.library-browsable && !root.collector-active && !root.device-library-active && root.folder-libraries.length == 0: Text {
+                text: root.can-open-folder ? "Open a music folder to start a local library." : "Add a server to start listening.";
+                color: Theme.muted; wrap: word-wrap;
+            }
+            Rectangle {
+                height: max(44px, 34px * root.text-scale);
+                IconButton {
+                    width: 100%; height: 100%; primary: true;
+                    text: root.home-action == HomeAction.browse ? "Browse library"
+                        : root.home-action == HomeAction.open-folder ? "Open folder"
+                        : root.home-action == HomeAction.refresh-server ? "Refresh library"
+                        : root.home-action == HomeAction.refresh-device ? "Refresh music library"
+                        : root.home-action == HomeAction.refresh-folder ? "Refresh folder"
+                        : "Add a server";
+                    label: self.text;
+                    enabled: root.home-action == HomeAction.refresh-server ? !root.collector-busy
+                        : (root.home-action == HomeAction.refresh-folder || root.home-action == HomeAction.refresh-device) ? !root.scanning
+                        : true;
+                    clicked => {
+                        if root.home-action == HomeAction.browse { root.browse-library(); }
+                        else if root.home-action == HomeAction.open-folder { root.open-folder(); }
+                        else if root.home-action == HomeAction.refresh-server { root.refresh-server(); }
+                        else if root.home-action == HomeAction.add-server { root.open-server-settings(); }
+                        else { root.refresh-folder(); }
+                    }
+                }
+            }
+            if root.collector-active: Button { text: "Lists"; accessible-label: "Lists"; min-height: 44px;
+                clicked => { root.open-lists(); } }
+            if root.home-action != HomeAction.add-server: Rectangle { height: 1px; background: Theme.divider; }
+            if root.can-open-folder && root.home-action != HomeAction.open-folder: Button { text: "Open folder"; accessible-label: "Open folder"; min-height: 44px;
+                clicked => { root.open-folder(); } }
+            if root.home-action != HomeAction.add-server: Button { text: "Manage servers"; accessible-label: "Manage servers"; min-height: 44px;
+                clicked => { root.open-server-settings(); } }
+            Rectangle { min-height: 0px; vertical-stretch: 1; }
+        }
+    }
+}

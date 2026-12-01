@@ -1,0 +1,91 @@
+import { ConnectionIndicator, ConnectionKind } from "connection-indicator.slint";
+import { Theme } from "theme.slint";
+import { TransportButton } from "transport-button.slint";
+import { TransportSeek } from "transport-seek.slint";
+
+export component PlaybackDock inherits Rectangle {
+    in property <bool> wide: true;
+    in property <bool> short: false;
+    in property <bool> touch-input;
+    in property <bool> edge-to-edge;
+    in property <float> text-scale: 1;
+    in property <length> dock-bottom-inset;
+    in property <bool> playing;
+    in property <string> now-title;
+    in property <string> now-artist;
+    in property <float> level;
+    in property <string> elapsed;
+    in property <string> duration;
+    in-out property <float> progress;
+    out property <bool> scrubbing: playhead.scrubbing;
+    in property <bool> scanning;
+    in property <bool> source-loading;
+    in property <float> scan-progress;
+    in property <string> status;
+    in property <ConnectionKind> connection-kind;
+
+    callback previous();
+    callback toggle-play();
+    callback next();
+    callback seek(float);
+
+    accessible-role: region;
+    accessible-label: "Playback dock";
+    // The dock continues behind the home indicator. Only its foreground
+    // consumes the bottom inset, once; no floating card above an empty chin.
+    height: root.short ? transport-content.min-height : max(104px * root.text-scale + root.dock-bottom-inset, transport-content.min-height);
+    background: Theme.transport;
+    border-radius: root.edge-to-edge ? 0px : 9px;
+
+    transport-content := VerticalLayout {
+        padding: root.wide ? 8px : 16px;
+        padding-top: root.short ? 4px : (root.wide ? 8px : 12px);
+        padding-bottom: max(root.short ? 4px : 8px, root.dock-bottom-inset);
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 10px;
+            TransportButton { icon: @image-url("icons/previous.svg"); label: "Previous track"; button-size: root.touch-input ? 44px : 40px; clicked => { root.previous(); } }
+            TransportButton {
+                width: 48px; height: root.touch-input ? 44px : 40px;
+                primary: true;
+                icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                label: root.playing ? "Pause" : "Play";
+                clicked => { root.toggle-play(); }
+            }
+            TransportButton { icon: @image-url("icons/next.svg"); label: "Next track"; button-size: root.touch-input ? 44px : 40px; clicked => { root.next(); } }
+            VerticalLayout {
+                Text { text: root.now-title; color: Theme.text; overflow: elide; font-weight: 600; }
+                Text { text: root.now-artist; color: Theme.muted; overflow: elide; font-size: 12px * root.text-scale; }
+            }
+            if root.wide: Rectangle {
+                width: 68px; background: Theme.divider;
+                Rectangle { y: parent.height * (1 - root.level); height: parent.height * root.level; width: parent.width; background: Theme.accent; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: root.elapsed; color: Theme.muted; width: max(40px * root.text-scale, self.preferred-width); vertical-alignment: center; }
+            playhead := TransportSeek { touch-input: root.touch-input; position <=> root.progress; seek(v) => { root.seek(v); } }
+            Text { text: root.duration; color: Theme.muted; width: max(40px * root.text-scale, self.preferred-width); vertical-alignment: center; horizontal-alignment: right; }
+        }
+        if root.scanning && !root.source-loading: Rectangle {
+            height: 3px; background: Theme.hover;
+            Rectangle { height: 100%; width: parent.width * root.scan-progress; background: Theme.accent; }
+        }
+        HorizontalLayout {
+            height: max(connection-control.height, playback-status.preferred-height); spacing: 6px;
+            // Balance the connection icon so multiline phone status stays
+            // centered and clear of the display's lower corner curves.
+            if root.edge-to-edge: Rectangle { width: connection-control.width; }
+            playback-status := Text {
+                text: root.status; color: Theme.muted;
+                wrap: root.edge-to-edge && !root.short ? TextWrap.word-wrap : TextWrap.no-wrap;
+                overflow: root.edge-to-edge && !root.short ? TextOverflow.clip : TextOverflow.elide;
+                horizontal-alignment: root.edge-to-edge ? TextHorizontalAlignment.center : TextHorizontalAlignment.left;
+                vertical-alignment: center; font-size: 11px * root.text-scale;
+                accessible-label: "Playback status"; horizontal-stretch: 1;
+            }
+            connection-control := ConnectionIndicator { kind: root.connection-kind; touch-input: root.touch-input; text-scale: root.text-scale; available-width: parent.width; }
+        }
+    }
+}

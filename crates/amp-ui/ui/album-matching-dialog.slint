@@ -1,0 +1,51 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AlbumMatchRow } from "types.slint";
+
+export component AlbumMatchingDialog inherits Rectangle {
+    in property <float> text-scale: 1;
+    in property <bool> busy;
+    in property <string> status;
+    in property <[AlbumMatchRow]> rows;
+    callback closed();
+    callback cancelled();
+    callback applied(string);
+
+    background: Theme.raised;
+    border-color: Theme.muted;
+    border-width: 1px;
+    border-radius: 8px;
+
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            Text { text: "Matching local albums"; color: Theme.text; font-weight: 600; font-size: 20px * root.text-scale; wrap: word-wrap; horizontal-stretch: 1; }
+            Button { text: "Close"; clicked => { root.closed(); } }
+        }
+        Text { text: root.status; color: Theme.text; wrap: word-wrap; }
+        Text { text: "Review coverage and track assignments. These are identity suggestions, not catalog verification. Existing names and original files are preserved."; color: Theme.muted; wrap: word-wrap; }
+        if root.busy: Button { text: "Cancel matching"; clicked => { root.cancelled(); } }
+        ScrollView {
+            vertical-stretch: 1; min-height: 0px;
+            VerticalLayout {
+                spacing: 12px;
+                for candidate in root.rows: Rectangle {
+                    background: Theme.raised; border-radius: 4px;
+                    HorizontalLayout {
+                        padding: 8px; spacing: 10px;
+                        Image { source: candidate.artwork; width: 64px; height: 64px; image-fit: contain; }
+                        VerticalLayout {
+                            Text { text: candidate.title; color: Theme.text; font-weight: 600; wrap: word-wrap; }
+                            Text { text: candidate.artist; color: Theme.text; wrap: word-wrap; }
+                            Text { text: candidate.detail; color: Theme.muted; wrap: word-wrap; }
+                            Text { text: candidate.tracks; color: Theme.text; wrap: word-wrap; }
+                            Button { text: candidate.applicable ? "Use this album" : "Needs manual mapping";
+                                enabled: candidate.applicable && !root.busy;
+                                clicked => { root.applied(candidate.release); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

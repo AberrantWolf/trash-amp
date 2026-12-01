@@ -69,7 +69,7 @@ enum RowGroup {
     Entries(Entries, usize),
     Label {
         title: SharedString,
-        kind: i32,
+        kind: BrowserRowKind,
         action: Action,
     },
 }
@@ -87,7 +87,7 @@ impl RowGroup {
 struct BrowserRows(Vec<RowGroup>);
 
 impl BrowserRows {
-    fn push_label(&mut self, text: String, kind: i32, action: Action) {
+    fn push_label(&mut self, text: String, kind: BrowserRowKind, action: Action) {
         self.0.push(RowGroup::Label {
             title: text.into(),
             kind,
@@ -269,13 +269,13 @@ fn row(entry: &Entry, compact: bool) -> BrowserRow {
     let kind = match &entry.target {
         Target::Album(_) => {
             if compact {
-                5
+                BrowserRowKind::CompactAlbum
             } else {
-                1
+                BrowserRowKind::Album
             }
         }
-        Target::Artist(_) => 2,
-        Target::Track { .. } => 3,
+        Target::Artist(_) => BrowserRowKind::Artist,
+        Target::Track { .. } => BrowserRowKind::Track,
     };
     BrowserRow {
         artwork: Default::default(),
@@ -283,25 +283,25 @@ fn row(entry: &Entry, compact: bool) -> BrowserRow {
         title: entry.title.clone().into(),
         artist: entry.artist.clone().into(),
         subtitle: match kind {
-            2 => format!(
+            BrowserRowKind::Artist => format!(
                 "{} album{}",
                 entry.album_count,
                 if entry.album_count == 1 { "" } else { "s" }
             )
             .into(),
-            3 => entry.album.clone().into(),
+            BrowserRowKind::Track => entry.album.clone().into(),
             _ => entry.artist.clone().into(),
         },
         status: entry.playback_block.unwrap_or_default().into(),
         scan_status: entry.scan_status.clone().unwrap_or_default().into(),
-        duration: if kind == 3 {
+        duration: if kind == BrowserRowKind::Track {
             time(entry.seconds)
         } else {
             SharedString::default()
         },
     }
 }
-fn label(title: String, kind: i32) -> BrowserRow {
+fn label(title: String, kind: BrowserRowKind) -> BrowserRow {
     BrowserRow {
         title: title.into(),
         kind,
@@ -337,7 +337,7 @@ fn render_browser(ui: &PlayerWindow, s: &mut State) {
             } else {
                 "Updating library…"
             };
-            rows.push_label(text.into(), 6, Action::None);
+            rows.push_label(text.into(), BrowserRowKind::StatusNote, Action::None);
         }
     } else {
         for (i, (title, entries)) in [
@@ -351,7 +351,11 @@ fn render_browser(ui: &PlayerWindow, s: &mut State) {
             if b.section.is_some_and(|section| section != i) || entries.is_empty() {
                 continue;
             }
-            rows.push_label(format!("{title} ({})", entries.len()), 0, Action::None);
+            rows.push_label(
+                format!("{title} ({})", entries.len()),
+                BrowserRowKind::SectionHeader,
+                Action::None,
+            );
             rows.push_entries(
                 Entries::Matches(entries.clone()),
                 if b.section.is_some() { usize::MAX } else { 5 },
@@ -359,7 +363,7 @@ fn render_browser(ui: &PlayerWindow, s: &mut State) {
             if b.section.is_none() && entries.len() > 5 {
                 rows.push_label(
                     format!("Show all {} {title}", entries.len()),
-                    4,
+                    BrowserRowKind::More,
                     Action::More(i),
                 );
             }
@@ -372,7 +376,7 @@ fn render_browser(ui: &PlayerWindow, s: &mut State) {
                     "No results"
                 }
                 .into(),
-                6,
+                BrowserRowKind::StatusNote,
                 Action::None,
             );
         }
@@ -380,12 +384,12 @@ fn render_browser(ui: &PlayerWindow, s: &mut State) {
     if !b.query.trim().is_empty() && ui.get_collector_active() && !ui.get_collector_online() {
         rows.push_label(
             "Offline track results cover cached albums".into(),
-            6,
+            BrowserRowKind::StatusNote,
             Action::None,
         );
     }
     if let Some(error) = &b.search_error {
-        rows.push_label(error.clone(), 6, Action::None);
+        rows.push_label(error.clone(), BrowserRowKind::StatusNote, Action::None);
     }
     let rows = Rc::new(rows);
     let artwork = s.artwork.clone();
@@ -421,15 +425,18 @@ fn render_artist(ui: &PlayerWindow, s: &mut State, name: &str) {
         )
         .into(),
     );
-    let mut rows = vec![label("Albums".into(), 0)];
+    let mut rows = vec![label("Albums".into(), BrowserRowKind::SectionHeader)];
     let mut actions = vec![Action::None];
     append_entries(&mut rows, &mut actions, &page.albums, usize::MAX);
     if page.albums.is_empty() {
-        rows.push(label("No albums as album artist".into(), 6));
+        rows.push(label(
+            "No albums as album artist".into(),
+            BrowserRowKind::StatusNote,
+        ));
         actions.push(Action::None);
     }
     if !page.appearances.is_empty() {
-        rows.push(label("Appears on".into(), 0));
+        rows.push(label("Appears on".into(), BrowserRowKind::SectionHeader));
         actions.push(Action::None);
         for (album, tracks) in page.appearances {
             rows.push(row(&album, true));
@@ -673,6 +680,14 @@ pub(super) fn rebuild(ui: &PlayerWindow, s: &mut State, reset: bool) {
     );
 }
 
+pub(super) fn is_active(s: &State) -> bool {
+    let b = &s.browser;
+    b.due.is_some()
+        || b.searching
+        || b.pending_open.is_some()
+        || b.index_version < b.first_valid_index_version
+        || b.catalog_version != b.index_version
+}
 pub(super) fn poll(ui: &PlayerWindow, s: &mut State) {
     if let Some((revision, index)) = s.browser.index_builder.poll() {
         if revision >= s.browser.first_valid_index_version && revision > s.browser.index_version {
@@ -872,11 +887,13 @@ fn row_action(s: &State, detail: bool, index: usize) -> Option<Action> {
         s.browser.rows.action(index)
     }
 }
-fn action(ui: &PlayerWindow, s: &mut State, detail: bool, i: i32, verb: i32) {
+fn action(ui: &PlayerWindow, s: &mut State, detail: bool, i: i32, verb: BrowseAction) {
     let action = row_action(s, detail, i as usize);
     match action {
         Some(Action::Open(target)) => match verb {
-            3 if matches!(target, Target::Track { .. }) && ui.get_tap_to_play() => {
+            BrowseAction::PointerActivate
+                if matches!(target, Target::Track { .. }) && ui.get_tap_to_play() =>
+            {
                 s.browser.pending_open = None;
                 s.browser.selected_result = Some(target);
                 if !detail {
@@ -888,13 +905,15 @@ fn action(ui: &PlayerWindow, s: &mut State, detail: bool, i: i32, verb: i32) {
                     ui.set_status("Playing from track".into());
                 }
             }
-            1 => {
+            BrowseAction::Play => {
                 if s.browser.pending_open.is_some() {
                     open(ui, s, target.clone());
                 }
                 play_one(ui, s, &target);
             }
-            3 if matches!(target, Target::Track { .. }) && (detail || !ui.get_wide()) => {
+            BrowseAction::PointerActivate
+                if matches!(target, Target::Track { .. }) && (detail || !ui.get_wide()) =>
+            {
                 // Keep a disappearing row alive during the double-click interval. Sidebar
                 // rows on desktop do not disappear and can navigate immediately.
                 s.browser.selected_result = Some(target.clone());
@@ -904,13 +923,13 @@ fn action(ui: &PlayerWindow, s: &mut State, detail: bool, i: i32, verb: i32) {
                     ui.set_browser_selected(i);
                 }
             }
-            2 => {
+            BrowseAction::Enqueue => {
                 s.browser.pending_open = None;
                 if let Some(track) = resolve_track(s, &target) {
                     enqueue_track(ui, s, track);
                 }
             }
-            _ => open(ui, s, target),
+            BrowseAction::Activate | BrowseAction::PointerActivate => open(ui, s, target),
         },
         Some(Action::More(section)) => {
             push(ui, s);
@@ -1314,7 +1333,7 @@ mod tests {
             5
         );
         ui.set_browser_y(-80.0);
-        ui.invoke_browse_action(false, more as i32, 0);
+        ui.invoke_browse_action(false, more as i32, BrowseAction::Activate);
         assert!(ui.get_section_open());
         assert!(state.borrow().browser.rows.len() > 5);
         ui.invoke_back();
@@ -1346,7 +1365,7 @@ mod tests {
         Arc::make_mut(&mut state.borrow_mut().library)
             .albums
             .reverse();
-        ui.invoke_browse_action(false, i as i32, 0);
+        ui.invoke_browse_action(false, i as i32, BrowseAction::Activate);
         assert!(!ui.get_show_library());
         assert_eq!(ui.get_selected_track(), 0);
         assert!(state.borrow().playback.snapshot().current.is_none());
@@ -1355,7 +1374,7 @@ mod tests {
         ui.invoke_back();
         assert!(ui.get_show_library());
         assert_eq!(ui.get_search_text(), "movement");
-        ui.invoke_browse_action(false, i as i32, 2);
+        ui.invoke_browse_action(false, i as i32, BrowseAction::Enqueue);
         assert!(ui.get_show_library());
         let deadline = Instant::now() + Duration::from_secs(2);
         while state.borrow().playback.snapshot().up_next.is_empty() {
@@ -1532,7 +1551,7 @@ mod tests {
             .iter()
             .position(|a| matches!(a, Action::Open(Target::Track { .. })))
             .unwrap();
-        ui.invoke_browse_action(true, i as i32, 3);
+        ui.invoke_browse_action(true, i as i32, BrowseAction::PointerActivate);
         assert!(ui.get_show_library());
         assert!(state.borrow().browser.pending_open.is_some());
         let target = state
@@ -1549,14 +1568,14 @@ mod tests {
         assert_eq!(state.borrow().browser.selected_result, Some(target));
         assert!(state.borrow().playback.snapshot().current.is_none());
         ui.invoke_back();
-        ui.invoke_browse_action(true, i as i32, 3);
+        ui.invoke_browse_action(true, i as i32, BrowseAction::PointerActivate);
         assert!(state.borrow().browser.pending_open.is_some());
         ui.set_home(true);
         poll(&ui, &mut state.borrow_mut());
         assert!(state.borrow().browser.pending_open.is_none());
         assert!(ui.get_home() && ui.get_show_library());
         ui.set_home(false);
-        ui.invoke_browse_action(true, i as i32, 3);
+        ui.invoke_browse_action(true, i as i32, BrowseAction::PointerActivate);
         ui.set_search_text("changed".into());
         ui.invoke_search_changed();
         assert!(state.borrow().browser.pending_open.is_none());
@@ -1593,7 +1612,7 @@ mod tests {
                 .into_iter()
                 .map(|action| RowGroup::Label {
                     title: SharedString::default(),
-                    kind: 0,
+                    kind: BrowserRowKind::SectionHeader,
                     action,
                 })
                 .collect(),
@@ -1614,7 +1633,7 @@ mod tests {
                 [expected[2].clone(), expected[0].clone()]
             );
         }
-        ui.invoke_browse_action(false, 2, 3);
+        ui.invoke_browse_action(false, 2, BrowseAction::PointerActivate);
         assert!(state.borrow().browser.pending_open.is_none());
         assert!(
             ui.get_show_library(),
@@ -1624,7 +1643,7 @@ mod tests {
         assert_eq!(ui.get_status(), "Playing from track");
         // A mobile host retains tap behavior in landscape, independently of width.
         ui.set_wide(true);
-        ui.invoke_browse_action(true, 0, 3);
+        ui.invoke_browse_action(true, 0, BrowseAction::PointerActivate);
         assert!(state.borrow().browser.pending_open.is_none());
         drop(state);
         let _ = std::fs::remove_file(path);

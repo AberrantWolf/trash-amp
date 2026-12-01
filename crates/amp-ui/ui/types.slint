@@ -1,0 +1,7 @@
+export enum ListAction { create, rename, delete, remove-entry, move-up, move-down, retry, discard }
+// Where an "Add to list" request came from.
+export enum AddSource { album, track, browser, detail, queue }
+export enum BrowseAction { activate, play, enqueue, pointer-activate }
+export enum DownloadAction { download-album, remove-album, download-list, remove-list, retry-all, cancel-all, download-track }
+export struct AlbumMatchRow { artwork: image, title: string, artist: string, detail: string, tracks: string, release: string, applicable: bool }
+export struct DownloadRow { id: string, title: string, detail: string, pending: bool, complete: bool }

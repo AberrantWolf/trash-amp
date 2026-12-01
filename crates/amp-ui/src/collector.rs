@@ -123,10 +123,35 @@ fn connection_error(ui: &PlayerWindow, message: String) {
     ui.set_error_title("Connection failed".into());
     ui.set_error_message(message.into());
 }
-fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?)
+fn runtime() -> anyhow::Result<&'static tokio::runtime::Handle> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Handle, String>> =
+        std::sync::OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
+        std::thread::Builder::new()
+            .name("amp-collector-io".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        let handle = rt.handle().clone();
+                        let _ = tx.send(Ok(handle));
+                        rt.block_on(std::future::pending::<()>());
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(error.to_string()));
+                    }
+                }
+            })
+            .map_err(|error| format!("Start Collector async runtime: {error}"))?;
+        rx.recv()
+            .map_err(|_| "Collector async runtime exited during startup".to_owned())?
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(message) => anyhow::bail!("{message}"),
+    }
 }
 fn install(ui: &PlayerWindow, state: &Rc<RefCell<State>>, view: &View, downloads: &[Download]) {
     let mut s = state.borrow_mut();
@@ -252,7 +277,7 @@ fn list_cards<'a>(
         .map(|list| {
             (
                 BrowserRow {
-                    kind: 1,
+                    kind: BrowserRowKind::Album,
                     title: list.list.name.clone().into(),
                     subtitle: list_subtitle(snapshot, list).into(),
                     status: if list.list.can_edit { "" } else { "Read only" }.into(),
@@ -389,7 +414,7 @@ fn render_list(ui: &PlayerWindow, view: &View, downloads: &[Download]) {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 BrowserRow {
-                    kind: 1,
+                    kind: BrowserRowKind::Album,
                     title: e.title.clone().into(),
                     artist: e.artist.as_deref().unwrap_or("").into(),
                     subtitle: subtitle.into(),
@@ -1380,14 +1405,14 @@ impl Controller {
             let inventory = download_records.clone();
             ui.on_download_action(move |verb| {
                 let Some(ui) = weak.upgrade() else { return };
-                if verb == 5 {
+                if verb == DownloadAction::CancelAll {
                     if let Err(error) = downloads.request_cancel() {
                         ui.set_download_status(error.to_string().into());
                     }
                     return;
                 }
                 let tracks = (|| -> anyhow::Result<Vec<Track>> {
-                    if verb == 4 {
+                    if verb == DownloadAction::RetryAll {
                         let tracks: Vec<_> = inventory
                             .borrow()
                             .iter()
@@ -1398,7 +1423,10 @@ impl Controller {
                         return Ok(tracks);
                     }
                     let view = view.borrow();
-                    if verb == 2 || verb == 3 {
+                    if matches!(
+                        verb,
+                        DownloadAction::DownloadList | DownloadAction::RemoveList
+                    ) {
                         let key = view.selected.context("Select server")?;
                         let list = view.selected_list().context("Select list")?;
                         Ok(PlaylistTracks::new(key, list, &inventory.borrow())
@@ -1408,7 +1436,7 @@ impl Controller {
                         let s = state.borrow();
                         let index = s.selected.context("Select album")?;
                         let tracks = displayed_tracks(&s, index);
-                        if verb == 6 {
+                        if verb == DownloadAction::DownloadTrack {
                             Ok(vec![
                                 tracks
                                     .get(ui.get_selected_track() as usize)
@@ -1424,13 +1452,16 @@ impl Controller {
                     Ok(t) => t,
                     Err(e) => {
                         ui.set_download_status(e.to_string().into());
-                        if verb != 4 {
+                        if verb != DownloadAction::RetryAll {
                             ui.set_status(e.to_string().into());
                         }
                         return;
                     }
                 };
-                let action = if verb == 1 || verb == 3 {
+                let action = if matches!(
+                    verb,
+                    DownloadAction::RemoveAlbum | DownloadAction::RemoveList
+                ) {
                     amp_app::downloads::Action::Remove
                 } else {
                     amp_app::downloads::Action::Download
@@ -1729,6 +1760,17 @@ impl Controller {
         if let Some(message) = message {
             ui.set_status(message.into());
         }
+    }
+
+    pub fn is_active(&self, ui: &PlayerWindow) -> bool {
+        ui.get_collector_busy()
+            || ui.get_collector_album_loading()
+            || ui.get_collector_list_loading()
+            || self.source_projection.is_some()
+            || self.view.borrow().operation.is_some()
+            || self
+                .connection_probe
+                .is_some_and(|(_, _, _, pending)| pending)
     }
 
     pub fn poll(&mut self) {
@@ -2141,24 +2183,23 @@ mod tests {
         ui.set_search_text("Alternate Movement 8".into());
         ui.invoke_search_changed();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let row = loop {
-            browse::poll(&ui, &mut state.borrow_mut());
-            if let Some(row) = ui
-                .get_browser_rows()
-                .iter()
-                .position(|r| r.kind == 3 && r.title == "Alternate Movement 8")
-            {
-                break row;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let row =
+            loop {
+                browse::poll(&ui, &mut state.borrow_mut());
+                if let Some(row) = ui.get_browser_rows().iter().position(|r| {
+                    r.kind == BrowserRowKind::Track && r.title == "Alternate Movement 8"
+                }) {
+                    break row;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            };
         // Retained/online search results can precede the album's actual tracks.
         Arc::make_mut(&mut view.snapshot.as_mut().unwrap().library).albums[0]
             .tracks
             .clear();
         install(&ui, &state, &view, &[]);
-        ui.invoke_browse_action(false, row as i32, 0);
+        ui.invoke_browse_action(false, row as i32, BrowseAction::Activate);
         assert_eq!(ui.get_selected_track(), -1);
         assert_eq!(ui.get_tracks().row_count(), 0);
         assert!(!ui.get_album_matching_available());
@@ -2197,7 +2238,7 @@ mod tests {
             .tracks
             .clear();
         install(&ui, &state, &view, &[]);
-        ui.invoke_browse_action(false, row as i32, 0);
+        ui.invoke_browse_action(false, row as i32, BrowseAction::Activate);
         assert_eq!(ui.get_tracks().row_count(), 0);
         ui.invoke_back();
         view.snapshot.as_mut().unwrap().library = Arc::new(full);

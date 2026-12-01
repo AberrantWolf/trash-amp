@@ -82,6 +82,10 @@ pub fn load(path: &Path) -> Option<slint::Image> {
         None
     })
 }
+/// Reports whether background thumbnail decodes are currently in flight.
+pub fn is_pending() -> bool {
+    CACHE.with_borrow(|cache| !cache.pending.is_empty())
+}
 /// Called by the presentation timer; row notifications only touch current models.
 pub fn poll() -> bool {
     let (changed, models) = CACHE.with_borrow_mut(|cache| {

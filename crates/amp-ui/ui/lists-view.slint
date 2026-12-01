@@ -1,0 +1,174 @@
+import { Button, LineEdit, ListView } from "std-widgets.slint";
+import { BrowserRow } from "browser-item.slint";
+import { IconButton } from "icon-button.slint";
+import { ListArt, ListCardItem, ListEntryItem } from "list-items.slint";
+import { Theme } from "theme.slint";
+import { DownloadAction, ListAction } from "types.slint";
+
+export component ListsView inherits Rectangle {
+    in property <bool> wide: true;
+    in property <bool> short: false;
+    in property <bool> edge-to-edge;
+    in property <bool> tap-to-play;
+    in property <float> text-scale: 1;
+    in-out property <string> list-sync-error;
+    in property <bool> list-sync-pending;
+    in property <bool> collector-busy;
+    in property <bool> collector-online;
+    in property <bool> collector-list-loading;
+    in property <int> open-list: -1;
+    in property <[BrowserRow]> list-cards;
+    in property <bool> can-create-list;
+    in-out property <bool> list-creating;
+    in-out property <string> new-list-name;
+    in property <int> open-list-art: -1;
+    in property <[BrowserRow]> list-rows;
+    in-out property <int> list-entry: -1;
+    in property <string> open-list-title;
+    in property <string> open-list-detail;
+    in property <bool> list-editable;
+    in-out property <bool> list-renaming;
+    in-out property <string> rename-text;
+    in-out property <bool> list-confirm-delete;
+    in-out property <bool> form-editing;
+
+    callback open-list-at(int);
+    callback list-command(ListAction, int, string);
+    callback play-list(bool);
+    callback play-list-from(int);
+    callback download-action(DownloadAction);
+    callback return-focus();
+
+    accessible-role: groupbox;
+    accessible-label: "Lists";
+    background: Theme.raised;
+    border-radius: root.edge-to-edge ? 0px : 6px;
+
+    VerticalLayout {
+        padding: root.wide ? 12px : 16px; spacing: 10px;
+        if root.list-sync-error != "": Rectangle {
+            background: Theme.surface; border-radius: 6px; border-width: 1px; border-color: Theme.accent;
+            accessible-role: groupbox; accessible-label: "List change not saved";
+            VerticalLayout {
+                padding: 10px; spacing: 8px;
+                Text { text: root.list-sync-error; color: Theme.text; wrap: word-wrap; accessible-live-region: polite; }
+                HorizontalLayout {
+                    spacing: 6px; alignment: start;
+                    if root.list-sync-pending: Button { text: "Try again"; enabled: !root.collector-busy && root.collector-online; clicked => { root.list-command(ListAction.retry, -1, ""); } }
+                    if root.list-sync-pending: Button { text: "Discard change"; enabled: !root.collector-busy; clicked => { root.list-command(ListAction.discard, -1, ""); } }
+                    if !root.list-sync-pending: Button { text: "Dismiss"; clicked => { root.list-sync-error = ""; } }
+                }
+            }
+        }
+        // Overview: every list at once.
+        if root.open-list < 0: VerticalLayout {
+            spacing: 8px; vertical-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.list-cards.length == 1 ? "1 list" : root.list-cards.length + " lists"; color: Theme.muted; vertical-alignment: center; horizontal-stretch: 1; }
+                if !root.list-creating: Button { text: "New list"; min-height: 36px; enabled: root.can-create-list && root.collector-online;
+                    clicked => { root.new-list-name = ""; root.list-creating = true; } }
+            }
+            if root.list-creating: HorizontalLayout {
+                spacing: 6px;
+                LineEdit {
+                    text <=> root.new-list-name; placeholder-text: "List name"; accessible-label: "New list name";
+                    init => { self.focus(); }
+                    changed has-focus => { root.form-editing = self.has-focus; }
+                    accepted => { if root.new-list-name != "" { root.list-command(ListAction.create, -1, root.new-list-name); root.list-creating = false; } }
+                    key-pressed(event) => { if event.text == Key.Escape { root.list-creating = false; root.return-focus(); return accept; } return reject; }
+                }
+                Button { text: "Create"; enabled: root.new-list-name != "" && !root.collector-busy && root.collector-online;
+                    clicked => { root.list-command(ListAction.create, -1, root.new-list-name); root.list-creating = false; } }
+                Button { text: "Cancel"; clicked => { root.list-creating = false; root.return-focus(); } }
+            }
+            if !root.collector-online: Text { text: "Offline. Lists are read-only until the server is reachable; downloaded tracks still play."; color: Theme.muted; wrap: word-wrap; }
+            if root.list-cards.length == 0: Text {
+                text: "No lists yet. Create one here, or use the + button on any album or track in your library.";
+                color: Theme.muted; wrap: word-wrap;
+            }
+            ListView {
+                accessible-label: "Saved lists";
+                min-height: 0px; vertical-stretch: 1;
+                for card[i] in root.list-cards: ListCardItem {
+                    item: card; text-scale: root.text-scale;
+                    open => { root.open-list-at(i); }
+                }
+            }
+        }
+        // An open list reads like an album.
+        if root.open-list >= 0: VerticalLayout {
+            spacing: 10px; vertical-stretch: 1;
+            HorizontalLayout {
+                spacing: 10px;
+                IconButton { label: "All lists"; icon: @image-url("icons/back.svg"); clicked => { root.open-list-at(-1); root.return-focus(); } }
+                ListArt {
+                    width: root.short ? 36px : (root.wide ? 64px : 48px); height: self.width;
+                    source: root.open-list-art >= 0 && root.open-list-art < root.list-rows.length ? root.list-rows[root.open-list-art].artwork : @image-url("");
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1; alignment: center; spacing: 2px;
+                    if !root.list-renaming: Text {
+                        text: root.open-list-title; color: Theme.text; font-weight: 600; wrap: word-wrap;
+                        font-size: (root.short ? 20px : (root.wide ? 27px : 22px)) * root.text-scale;
+                    }
+                    if root.list-renaming: HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit {
+                            text <=> root.rename-text; accessible-label: "List name";
+                            init => { self.focus(); self.select-all(); }
+                            changed has-focus => { root.form-editing = self.has-focus; }
+                            accepted => { if root.rename-text != "" { root.list-command(ListAction.rename, -1, root.rename-text); root.list-renaming = false; } }
+                            key-pressed(event) => { if event.text == Key.Escape { root.list-renaming = false; root.return-focus(); return accept; } return reject; }
+                        }
+                        Button { text: "Save"; enabled: root.rename-text != "" && !root.collector-busy;
+                            clicked => { root.list-command(ListAction.rename, -1, root.rename-text); root.list-renaming = false; } }
+                        Button { text: "Cancel"; clicked => { root.list-renaming = false; root.return-focus(); } }
+                    }
+                    Text { text: root.open-list-detail; color: Theme.muted; wrap: word-wrap; font-size: 13px * root.text-scale; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px; alignment: start;
+                IconButton { label: "Play list"; icon: @image-url("icons/play.svg"); primary: true; enabled: root.list-rows.length > 0; clicked => { root.play-list(false); } }
+                IconButton { label: "Shuffle list"; icon: @image-url("icons/shuffle.svg"); enabled: root.list-rows.length > 0; clicked => { root.play-list(true); } }
+                IconButton { label: "Download list"; icon: @image-url("icons/download.svg"); enabled: !root.collector-list-loading && root.list-rows.length > 0 && !root.collector-busy && root.collector-online; clicked => { root.download-action(DownloadAction.download-list); } }
+                IconButton { label: "Remove list downloads"; icon: @image-url("icons/remove-download.svg"); clicked => { root.download-action(DownloadAction.remove-list); } }
+                if root.list-editable: IconButton { label: "Rename list"; icon: @image-url("icons/edit.svg"); enabled: root.collector-online && !root.collector-busy;
+                    clicked => { root.rename-text = root.open-list-title; root.list-confirm-delete = false; root.list-renaming = true; } }
+                if root.list-editable: IconButton { label: "Delete list"; icon: @image-url("icons/trash.svg"); enabled: root.collector-online && !root.collector-busy;
+                    clicked => { root.list-renaming = false; root.list-confirm-delete = true; } }
+            }
+            if root.list-confirm-delete: Rectangle {
+                background: Theme.surface; border-radius: 6px;
+                HorizontalLayout {
+                    padding: 8px; spacing: 6px;
+                    Text { text: "Delete “" + root.open-list-title + "”? The music stays in your library."; color: Theme.text; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                    Button { text: "Delete"; enabled: !root.collector-busy && root.collector-online;
+                        clicked => { root.list-command(ListAction.delete, -1, ""); root.list-confirm-delete = false; } }
+                    Button { text: "Keep"; clicked => { root.list-confirm-delete = false; } }
+                }
+            }
+            if root.collector-list-loading: Text { text: "Loading list…"; color: Theme.muted; wrap: word-wrap; }
+            if root.list-rows.length == 0 && !root.collector-list-loading: Text {
+                text: root.list-editable ? "This list is empty. Use the + button on an album or track in your library to add music." : "This list is empty.";
+                color: Theme.muted; wrap: word-wrap;
+            }
+            ListView {
+                accessible-label: "List entries";
+                min-height: 0px; vertical-stretch: 1;
+                for item[i] in root.list-rows: ListEntryItem {
+                    item: item; index: i; text-scale: root.text-scale; tap-to-play: root.tap-to-play;
+                    selected: i == root.list-entry;
+                    editable: root.list-editable && root.collector-online; busy: root.collector-busy;
+                    first: i == 0; last: i == root.list-rows.length - 1;
+                    select => { root.list-entry = i; }
+                    play => { root.list-entry = i; root.play-list-from(i); }
+                    remove => { root.list-command(ListAction.remove-entry, i, ""); }
+                    move-up => { root.list-command(ListAction.move-up, i, ""); }
+                    move-down => { root.list-command(ListAction.move-down, i, ""); }
+                }
+            }
+        }
+    }
+}
