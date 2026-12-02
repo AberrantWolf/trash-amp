@@ -2073,3 +2073,49 @@ fn native_catalog_refresh_preserves_track_identity_and_clears_a_removed_album() 
     drop(services);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn home_auth_required_shows_sign_in_again_and_hides_refresh() {
+    use i_slint_backend_testing::ElementHandle;
+    use std::cell::Cell;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = PlayerWindow::new().unwrap();
+    ui.set_wide(false);
+    ui.set_home(true);
+    ui.set_library_browsable(true);
+    ui.set_collector_active(true);
+    ui.set_collector_auth_required(true);
+    ui.set_collector_auth_message(
+        "Your sign-in expired. Sign in again to refresh and stream from this server.".into(),
+    );
+    ui.window().set_size(slint::LogicalSize::new(390., 740.));
+    let reconnects = Rc::new(Cell::new(0));
+    let count = reconnects.clone();
+    ui.on_reconnect_server(move || count.set(count.get() + 1));
+    ui.show().unwrap();
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Refresh")
+            .next()
+            .is_none(),
+        "Dead-end Refresh icon should hide when sign-in is required"
+    );
+    let sign_in = ElementHandle::find_by_accessible_label(&ui, "Sign in again")
+        .next()
+        .expect("Sign in again button");
+    sign_in.invoke_accessible_default_action();
+    assert_eq!(reconnects.get(), 1);
+    // A non-sign-in busy state (e.g. background refresh) must not show Cancel sign-in.
+    ui.set_collector_busy(true);
+    ui.set_collector_signing_in(false);
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Cancel sign-in")
+            .next()
+            .is_none()
+    );
+    ui.set_collector_signing_in(true);
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Cancel sign-in")
+            .next()
+            .is_some()
+    );
+}

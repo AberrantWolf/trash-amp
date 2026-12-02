@@ -77,7 +77,7 @@ enum Event {
         anyhow::Result<Box<api::CollectionListView>>,
     ),
     Removed(ConnectionKey, anyhow::Result<()>),
-    ConnectionChecked(u64, ConnectionKey, ConnectionState),
+    ConnectionChecked(u64, ConnectionKey, ConnectionState, Option<i64>),
 }
 pub struct Controller {
     rx: mpsc::Receiver<Event>,
@@ -104,11 +104,80 @@ struct SourceProjection {
 fn connection_kind(state: ConnectionState) -> ConnectionKind {
     match state {
         ConnectionState::Disconnected => ConnectionKind::Disconnected,
+        ConnectionState::AuthExpired | ConnectionState::AuthRevoked => ConnectionKind::AuthRequired,
         ConnectionState::Connected => ConnectionKind::Checking,
         ConnectionState::Public => ConnectionKind::Public,
         ConnectionState::Lan => ConnectionKind::Lan,
         ConnectionState::Direct => ConnectionKind::Direct,
         ConnectionState::StreamingUnavailable => ConnectionKind::Unavailable,
+    }
+}
+const EXPIRY_WARNING_DAYS: i64 = 5;
+fn sync_auth_ui(ui: &PlayerWindow, state: ConnectionState, expires_in_days: Option<i64>) {
+    match state {
+        ConnectionState::AuthExpired => {
+            ui.set_collector_auth_required(true);
+            ui.set_collector_auth_message(
+                "Your sign-in expired. Sign in again to refresh and stream from this server."
+                    .into(),
+            );
+        }
+        ConnectionState::AuthRevoked => {
+            ui.set_collector_auth_required(true);
+            ui.set_collector_auth_message(
+                "This device’s sign-in is no longer valid. Sign in again to reconnect.".into(),
+            );
+        }
+        _ => {
+            ui.set_collector_auth_required(false);
+            let notice = expires_in_days
+                .filter(|days| *days > 0 && *days <= EXPIRY_WARNING_DAYS)
+                .map(|days| {
+                    if days == 1 {
+                        "Your sign-in expires within a day. Sign in again to stay connected."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Your sign-in expires in {days} days. Sign in again to stay connected."
+                        )
+                    }
+                })
+                .unwrap_or_default();
+            ui.set_collector_auth_message(notice.into());
+        }
+    }
+}
+fn format_connection_status(state: ConnectionState, online: bool, updated: u64) -> String {
+    let prefix = match state {
+        ConnectionState::AuthExpired => "Sign-in expired",
+        ConnectionState::AuthRevoked => "Sign-in required",
+        _ if online => "Connected",
+        _ => "Cached / offline",
+    };
+    format!(
+        "{prefix} · last refresh {} seconds ago",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(updated)
+    )
+}
+fn sync_server_url(ui: &PlayerWindow, view: &View) {
+    let Some(selected) = view
+        .selected
+        .and_then(|key| view.connections.iter().find(|c| c.key == key))
+    else {
+        return;
+    };
+    let current = ui.get_server_url();
+    if current.is_empty()
+        || view
+            .connections
+            .iter()
+            .any(|c| c.endpoint == current.as_str())
+    {
+        ui.set_server_url(selected.endpoint.clone().into());
     }
 }
 pub fn queue_label(t: &Track) -> String {
@@ -182,25 +251,13 @@ fn install(ui: &PlayerWindow, state: &Rc<RefCell<State>>, view: &View, downloads
         s.library = snapshot.library_for(view.collection);
         s.artwork = snapshot.artwork.clone();
         ui.set_connection_status(
-            format!(
-                "{} · last refresh {} seconds ago",
-                if view.online {
-                    "Connected"
-                } else {
-                    "Cached / offline"
-                },
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    .saturating_sub(snapshot.updated)
-            )
-            .into(),
+            format_connection_status(view.connection, view.online, snapshot.updated).into(),
         );
     } else {
         s.library = Arc::default();
         s.artwork = Arc::default();
     }
+    sync_server_url(ui, view);
     let album_keys = s
         .library
         .albums
@@ -897,18 +954,27 @@ impl Controller {
             let view = view.clone();
             ui.on_connect_server(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                let url = match ui.get_server_url().parse() {
+                let url: amp_collector::ServerUrl = match ui.get_server_url().parse() {
                     Ok(url) => url,
                     Err(e) => {
                         connection_error(&ui, format!("Invalid URL: {e}"));
                         return;
                     }
                 };
-                let trust = if ui.get_certificate_path().is_empty() {
-                    None
+                let (trust, saved_key) = if ui.get_certificate_path().is_empty() {
+                    let saved_key = view
+                        .borrow()
+                        .connections
+                        .iter()
+                        .find(|c| {
+                            c.endpoint.parse::<amp_collector::ServerUrl>().ok().as_ref()
+                                == Some(&url)
+                        })
+                        .map(|c| c.key);
+                    (None, saved_key)
                 } else {
                     match read_trust(Path::new(ui.get_certificate_path().as_str())) {
-                        Ok(s) => Some(s),
+                        Ok(s) => (Some(s), None),
                         Err(e) => {
                             connection_error(&ui, format!("Could not read the trust file: {e:#}"));
                             return;
@@ -916,6 +982,7 @@ impl Controller {
                     }
                 };
                 ui.set_collector_busy(true);
+                ui.set_collector_signing_in(true);
                 ui.set_connection_status("Connecting to server…".into());
                 let v = g.advance();
                 view.borrow_mut().operation = Some((v, catalog.snapshot().source_load_revision));
@@ -925,6 +992,56 @@ impl Controller {
                 let catalog = catalog.clone();
                 std::thread::spawn(move || {
                     let result = (|| {
+                        let trust = match (trust, saved_key) {
+                            (Some(t), _) => Some(t),
+                            (None, Some(key)) => a.reconnect_target(key).ok().and_then(|(_, t)| t),
+                            (None, None) => None,
+                        };
+                        runtime()?.block_on(a.enroll(
+                            url,
+                            trust,
+                            &|| g.current() != v,
+                            &mut |url| {
+                                let _ = tx.send(Event::Approval(v, url));
+                            },
+                        ))
+                    })();
+                    let result = result.and_then(|key| {
+                        if g.current() != v {
+                            anyhow::bail!("Catalog operation cancelled");
+                        }
+                        open_source(&catalog, v, key);
+                        Ok(Connected {
+                            connections: a.connections()?,
+                        })
+                    });
+                    let _ = tx.send(Event::Connected(v, result.map(Box::new)));
+                });
+            });
+        }
+        {
+            let a = adapter.clone();
+            let tx = tx.clone();
+            let g = generation.clone();
+            let weak = ui.as_weak();
+            let catalog = catalog.clone();
+            let view = view.clone();
+            ui.on_reconnect_server(move || {
+                let (Some(key), Some(ui)) = (view.borrow().selected, weak.upgrade()) else {
+                    return;
+                };
+                ui.set_collector_busy(true);
+                ui.set_collector_signing_in(true);
+                ui.set_connection_status("Connecting to server…".into());
+                let v = g.advance();
+                view.borrow_mut().operation = Some((v, catalog.snapshot().source_load_revision));
+                let a = a.clone();
+                let tx = tx.clone();
+                let g = g.clone();
+                let catalog = catalog.clone();
+                std::thread::spawn(move || {
+                    let result = (|| {
+                        let (url, trust) = a.reconnect_target(key)?;
                         runtime()?.block_on(a.enroll(
                             url,
                             trust,
@@ -955,9 +1072,15 @@ impl Controller {
             let state = state.clone();
             ui.on_cancel_connect(move || {
                 let v = g.advance();
-                view.borrow_mut().operation = None;
-                if let Some(key) = view.borrow().selected {
-                    open_source(&catalog, v, key);
+                let (selected, needs_auth) = {
+                    let mut view = view.borrow_mut();
+                    view.operation = None;
+                    (view.selected, view.connection.needs_auth())
+                };
+                if let Some(key) = selected {
+                    if !needs_auth {
+                        open_source(&catalog, v, key);
+                    }
                 } else if state.borrow().library.id == "demo" {
                     catalog.show_transient((*state.borrow().library).clone());
                 } else {
@@ -965,6 +1088,7 @@ impl Controller {
                 }
                 if let Some(ui) = weak.upgrade() {
                     ui.set_collector_busy(false);
+                    ui.set_collector_signing_in(false);
                     ui.set_connection_status("Operation cancelled".into());
                 }
             });
@@ -1554,6 +1678,9 @@ impl Controller {
                 view.connection = ConnectionState::Disconnected;
                 ui.set_collector_active(collector);
                 ui.set_collector_online(false);
+                ui.set_collector_signing_in(false);
+                ui.set_collector_auth_required(false);
+                ui.set_collector_auth_message("".into());
                 ui.set_connection_kind(ConnectionKind::Disconnected);
                 render_list(ui, &view, &self.download_records.borrow());
             }
@@ -1697,7 +1824,8 @@ impl Controller {
                     api::CollectionListChange::Rename { .. } => {
                         Some(format!("Renamed to “{}”", list.name))
                     }
-                    api::CollectionListChange::Append { .. } => Some(match &purpose {
+                    api::CollectionListChange::Append { .. }
+                    | api::CollectionListChange::AppendEntries { .. } => Some(match &purpose {
                         Purpose::Add(what) => format!("Added {what} to “{}”", list.name),
                         Purpose::Edit => format!("Added to “{}”", list.name),
                     }),
@@ -1893,17 +2021,27 @@ impl Controller {
                     );
                 }
                 Event::OpenFailed(v, message) if v == current => connection_error(&ui, message),
-                Event::Connected(v, result) if v == current => match result {
-                    Ok(ready) => {
-                        let mut view = self.view.borrow_mut();
-                        view.connections = ready.connections;
-                        ui.set_connection_status("Connected; loading library…".into());
+                Event::Connected(v, result) if v == current => {
+                    ui.set_collector_signing_in(false);
+                    match result {
+                        Ok(ready) => {
+                            let mut view = self.view.borrow_mut();
+                            view.connections = ready.connections;
+                            view.connection = ConnectionState::Connected;
+                            view.online = true;
+                            self.connection_probe = None;
+                            ui.set_collector_online(true);
+                            ui.set_connection_kind(ConnectionKind::Checking);
+                            ui.set_collector_auth_required(false);
+                            ui.set_collector_auth_message("".into());
+                            ui.set_connection_status("Connected; loading library…".into());
+                        }
+                        Err(e) => {
+                            self.view.borrow_mut().operation = None;
+                            connection_error(&ui, format!("Could not connect to Collector: {e:#}"))
+                        }
                     }
-                    Err(e) => {
-                        self.view.borrow_mut().operation = None;
-                        connection_error(&ui, format!("Could not connect to Collector: {e:#}"))
-                    }
-                },
+                }
                 Event::Mutation(v, key, purpose, applied)
                     if v == current && self.view.borrow().selected == Some(key) =>
                 {
@@ -1923,6 +2061,9 @@ impl Controller {
                                 view.online = false;
                                 view.connection = ConnectionState::Disconnected;
                                 ui.set_collector_online(false);
+                                ui.set_collector_signing_in(false);
+                                ui.set_collector_auth_required(false);
+                                ui.set_collector_auth_message("".into());
                                 ui.set_connection_kind(ConnectionKind::Disconnected);
                                 ui.set_connection_status(
                                     "Connection removed; completed downloads retained".into(),
@@ -1938,7 +2079,7 @@ impl Controller {
                     ui.set_download_status(message.clone().into());
                     ui.set_status(message.into());
                 }
-                Event::ConnectionChecked(v, key, status)
+                Event::ConnectionChecked(v, key, status, expires_in_days)
                     if v == current
                         && self.view.borrow().selected == Some(key)
                         && self
@@ -1955,11 +2096,19 @@ impl Controller {
                         *pending = false;
                     }
                     ui.set_connection_kind(connection_kind(status));
-                    let online = status != ConnectionState::Disconnected;
+                    sync_auth_ui(&ui, status, expires_in_days);
+                    let online = status.is_online();
                     let mut view = self.view.borrow_mut();
                     let recovered = !view.online && online;
                     view.online = online;
                     view.connection = status;
+                    if status.needs_auth()
+                        && let Some(snapshot) = &view.snapshot
+                    {
+                        ui.set_connection_status(
+                            format_connection_status(status, online, snapshot.updated).into(),
+                        );
+                    }
                     if recovered
                         && catalog.generation == current
                         && catalog.requested_source.is_none()
@@ -2094,8 +2243,8 @@ impl Controller {
                 let adapter = self.adapter.clone();
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let status = adapter.connection_state(key);
-                    let _ = tx.send(Event::ConnectionChecked(v, key, status));
+                    let (status, expires_in_days) = adapter.connection_status(key);
+                    let _ = tx.send(Event::ConnectionChecked(v, key, status, expires_in_days));
                 });
             }
         }
@@ -2526,32 +2675,85 @@ mod tests {
         ui.set_collector_busy(true);
         controller
             .tx
-            .send(Event::ConnectionChecked(1, key, ConnectionState::Lan))
+            .send(Event::ConnectionChecked(1, key, ConnectionState::Lan, None))
             .unwrap();
         controller.poll();
         assert_eq!(ui.get_connection_kind(), ConnectionKind::Disconnected);
         controller
             .tx
-            .send(Event::ConnectionChecked(2, key, ConnectionState::Lan))
+            .send(Event::ConnectionChecked(
+                2,
+                key,
+                ConnectionState::Lan,
+                Some(20),
+            ))
             .unwrap();
         controller.poll();
         assert_eq!(ui.get_connection_kind(), ConnectionKind::Lan);
         assert!(ui.get_collector_online());
+        assert!(!ui.get_collector_auth_required());
+        assert_eq!(ui.get_collector_auth_message(), "");
         controller
             .tx
-            .send(Event::ConnectionChecked(2, key, ConnectionState::Direct))
+            .send(Event::ConnectionChecked(
+                2,
+                key,
+                ConnectionState::Direct,
+                Some(3),
+            ))
             .unwrap();
         controller.poll();
         assert_eq!(ui.get_connection_kind(), ConnectionKind::Direct);
         assert!(ui.get_collector_online());
+        assert!(!ui.get_collector_auth_required());
+        assert!(ui.get_collector_auth_message().contains("3 days"));
+        controller
+            .tx
+            .send(Event::ConnectionChecked(
+                2,
+                key,
+                ConnectionState::AuthExpired,
+                Some(0),
+            ))
+            .unwrap();
+        controller.poll();
+        assert_eq!(ui.get_connection_kind(), ConnectionKind::AuthRequired);
+        assert!(!ui.get_collector_online());
+        assert!(ui.get_collector_auth_required());
+        assert!(ui.get_collector_auth_message().contains("expired"));
+        ui.set_collector_signing_in(true);
+        controller
+            .tx
+            .send(Event::Connected(
+                2,
+                Ok(Box::new(Connected {
+                    connections: controller.view.borrow().connections.clone(),
+                })),
+            ))
+            .unwrap();
+        controller.poll();
+        assert_eq!(ui.get_connection_kind(), ConnectionKind::Checking);
+        assert!(ui.get_collector_online());
+        assert!(!ui.get_collector_auth_required());
+        assert!(!ui.get_collector_signing_in());
+        assert_eq!(
+            controller.view.borrow().connection,
+            ConnectionState::Connected
+        );
         ui.invoke_source_changed(0);
         controller
             .tx
-            .send(Event::ConnectionChecked(2, key, ConnectionState::Public))
+            .send(Event::ConnectionChecked(
+                2,
+                key,
+                ConnectionState::Public,
+                None,
+            ))
             .unwrap();
         controller.poll();
         assert_eq!(ui.get_connection_kind(), ConnectionKind::Disconnected);
         assert!(!ui.get_collector_online());
+        assert!(!ui.get_collector_auth_required());
         {
             let mut view = controller.view.borrow_mut();
             view.selected = Some(key);
@@ -2563,6 +2765,7 @@ mod tests {
                 generation.current(),
                 key,
                 ConnectionState::Lan,
+                None,
             ))
             .unwrap();
         controller.poll();

@@ -122,11 +122,24 @@ pub struct SavedConnection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
     Disconnected,
+    AuthExpired,
+    AuthRevoked,
     Connected,
     Public,
     Lan,
     Direct,
     StreamingUnavailable,
+}
+impl ConnectionState {
+    pub fn is_online(self) -> bool {
+        !matches!(
+            self,
+            Self::Disconnected | Self::AuthExpired | Self::AuthRevoked
+        )
+    }
+    pub fn needs_auth(self) -> bool {
+        matches!(self, Self::AuthExpired | Self::AuthRevoked)
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -192,6 +205,13 @@ pub struct ListCommand {
     pub receipt: String,
 }
 type LoadedAlbumTracks = BTreeMap<(ConnectionKey, String), (String, Vec<Track>)>;
+const RENEWAL_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[derive(Default)]
+struct RenewalGate {
+    lock: tokio::sync::Mutex<()>,
+    last_failed: Mutex<Option<std::time::Instant>>,
+}
 
 pub struct Adapter {
     _profile_lock: std::fs::File,
@@ -205,6 +225,7 @@ pub struct Adapter {
     refresh_epoch: AtomicU64,
     staged: Mutex<BTreeMap<ConnectionKey, (u64, Snapshot)>>,
     download_token: Mutex<Option<MediaCancellation>>,
+    renewals: Mutex<BTreeMap<ConnectionKey, Arc<RenewalGate>>>,
 }
 impl amp_app::downloads::Backend for Adapter {
     fn pending(&self) -> Result<Vec<Track>> {
@@ -294,6 +315,7 @@ impl Adapter {
             refresh_epoch: AtomicU64::new(0),
             staged: Mutex::new(BTreeMap::new()),
             download_token: Mutex::new(None),
+            renewals: Mutex::new(BTreeMap::new()),
         }))
     }
     fn put(&self, kind: &str, id: &str, value: &impl Serialize) -> Result<()> {
@@ -474,10 +496,12 @@ impl Adapter {
                 removed: false,
             },
         )?;
+        self.renewals.lock().unwrap().remove(&key);
         Ok(key)
     }
     pub fn remove(&self, key: ConnectionKey) -> Result<()> {
         self.secrets.remove(key)?;
+        self.renewals.lock().unwrap().remove(&key);
         for (connection, token) in self.media.lock().unwrap().iter() {
             if *connection == key {
                 token.cancel()
@@ -495,23 +519,123 @@ impl Adapter {
     pub fn client(&self, key: ConnectionKey) -> Result<EnrolledClient> {
         Ok(EnrolledClient::from_storage(self.secrets.as_ref(), key)?)
     }
+    /// Return the saved server URL and, for pinned LAN servers, the saved pairing JSON
+    /// so the UI can re-enroll an expired or revoked connection in one step.
+    pub fn reconnect_target(&self, key: ConnectionKey) -> Result<(ServerUrl, Option<String>)> {
+        let connection: SavedConnection = self
+            .get("connection", &connection_id(key))?
+            .context("Unknown connection")?;
+        let url = connection.endpoint.parse()?;
+        let trust = match self.secrets.load(key)? {
+            Some(credential)
+                if credential.trust == collector_client::ConnectionTrust::PinnedCertificate =>
+            {
+                Some(serde_json::to_string(&credential.pairing)?)
+            }
+            _ => None,
+        };
+        Ok((url, trust))
+    }
+    /// Serialize credential renewal per connection across concurrent workers.
+    /// `EnrolledClient::renew_if_needed` re-checks storage under the lock, so a
+    /// concurrent caller that waited sees the freshly persisted credential and
+    /// skips issuing a duplicate renewal request. After a failed renewal, back off
+    /// so repeated flaky attempts do not rotate past the server's previous-token
+    /// grace slot.
+    pub async fn renew_if_needed(
+        &self,
+        key: ConnectionKey,
+        client: &EnrolledClient,
+    ) -> ids::Result<bool> {
+        if !client.needs_renewal(EnrolledClient::DEFAULT_RENEWAL_THRESHOLD) {
+            return Ok(false);
+        }
+        let gate = self
+            .renewals
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(RenewalGate::default()))
+            .clone();
+        if gate
+            .last_failed
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < RENEWAL_RETRY_BACKOFF)
+        {
+            return Ok(false);
+        }
+        let _guard = gate.lock.lock().await;
+        if gate
+            .last_failed
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < RENEWAL_RETRY_BACKOFF)
+        {
+            return Ok(false);
+        }
+        let result = client
+            .renew_if_needed(
+                self.secrets.as_ref(),
+                EnrolledClient::DEFAULT_RENEWAL_THRESHOLD,
+            )
+            .await;
+        match &result {
+            Ok(_) => *gate.last_failed.lock().unwrap() = None,
+            Err(ids::Error::CredentialRevoked | ids::Error::Unauthenticated) => {}
+            Err(_) => *gate.last_failed.lock().unwrap() = Some(std::time::Instant::now()),
+        }
+        result
+    }
     /// Run on a worker. Uses the shared client's trust and fallback policy and a
     /// media HEAD request; no audio is downloaded or prepared by this probe.
     pub fn connection_state(&self, key: ConnectionKey) -> ConnectionState {
+        self.connection_status(key).0
+    }
+    /// Probe the connection, silently renew credentials within the SDK's renewal
+    /// window, and report remaining credential lifetime (in whole days, rounded up)
+    /// when a valid credential is stored.
+    pub fn connection_status(&self, key: ConnectionKey) -> (ConnectionState, Option<i64>) {
+        let mut expires_in_days = match self.secrets.load(key) {
+            Ok(Some(credential)) => {
+                let remaining = credential.expires_at.timestamp() - now() as i64;
+                if remaining <= 0 {
+                    return (ConnectionState::AuthExpired, Some(0));
+                }
+                Some((remaining + 86_399) / 86_400)
+            }
+            Ok(None) | Err(_) => return (ConnectionState::Disconnected, None),
+        };
         let Ok(client) = self.client(key) else {
-            return ConnectionState::Disconnected;
+            return (ConnectionState::Disconnected, expires_in_days);
         };
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         else {
-            return ConnectionState::Disconnected;
+            return (ConnectionState::Disconnected, expires_in_days);
         };
-        if runtime.block_on(client.collections()).is_err() {
-            return ConnectionState::Disconnected;
+        match runtime.block_on(client.collections()) {
+            Ok(_) => {}
+            Err(ids::Error::CredentialRevoked | ids::Error::Unauthenticated) => {
+                return (ConnectionState::AuthRevoked, None);
+            }
+            Err(_) => return (ConnectionState::Disconnected, expires_in_days),
+        }
+        match runtime.block_on(self.renew_if_needed(key, &client)) {
+            Ok(_) => {
+                let remaining = client.credential().expires_at.timestamp() - now() as i64;
+                if remaining > 0 {
+                    expires_in_days = Some((remaining + 86_399) / 86_400);
+                }
+            }
+            Err(ids::Error::CredentialRevoked | ids::Error::Unauthenticated) => {
+                return (ConnectionState::AuthRevoked, None);
+            }
+            Err(_) => {}
         }
         let Some(snapshot) = self.snapshot(key).ok().flatten() else {
-            return ConnectionState::Connected;
+            return (ConnectionState::Connected, expires_in_days);
         };
         let candidate = snapshot
             .library
@@ -528,34 +652,36 @@ impl Adapter {
                 _ => None,
             });
         let Some((item, representation, file)) = candidate else {
-            return ConnectionState::Connected;
+            return (ConnectionState::Connected, expires_in_days);
         };
-        match client.media_reader(item, representation, file, MediaCancellation::default()) {
-            Ok(reader) if reader.is_local() => ConnectionState::Lan,
-            Ok(_) => runtime
-                .block_on(async {
-                    // RangeReader exposes only is_local(). The shared client's
-                    // nonlocal policy selects advertised direct HTTPS before public
-                    // fallback, and fails if that direct endpoint cannot be verified.
-                    // Classify only after a successful media HEAD, never from an
-                    // advertisement alone. An unreadable descriptor leaves the label
-                    // unconfirmed rather than guessing which nonlocal route worked.
-                    let response = client
-                        .get(client.api_url("api/v1/playback/routes")?)?
-                        .send()
-                        .await?;
-                    let descriptor = playback::playback_descriptor(response, key).await?;
-                    Ok::<_, anyhow::Error>(if descriptor.remote_media.is_some() {
-                        ConnectionState::Direct
-                    } else if descriptor.remote_media_allowed {
-                        ConnectionState::Public
-                    } else {
-                        ConnectionState::Connected
+        let state =
+            match client.media_reader(item, representation, file, MediaCancellation::default()) {
+                Ok(reader) if reader.is_local() => ConnectionState::Lan,
+                Ok(_) => runtime
+                    .block_on(async {
+                        // RangeReader exposes only is_local(). The shared client's
+                        // nonlocal policy selects advertised direct HTTPS before public
+                        // fallback, and fails if that direct endpoint cannot be verified.
+                        // Classify only after a successful media HEAD, never from an
+                        // advertisement alone. An unreadable descriptor leaves the label
+                        // unconfirmed rather than guessing which nonlocal route worked.
+                        let response = client
+                            .get(client.api_url("api/v1/playback/routes")?)?
+                            .send()
+                            .await?;
+                        let descriptor = playback::playback_descriptor(response, key).await?;
+                        Ok::<_, anyhow::Error>(if descriptor.remote_media.is_some() {
+                            ConnectionState::Direct
+                        } else if descriptor.remote_media_allowed {
+                            ConnectionState::Public
+                        } else {
+                            ConnectionState::Connected
+                        })
                     })
-                })
-                .unwrap_or(ConnectionState::Connected),
-            Err(_) => ConnectionState::StreamingUnavailable,
-        }
+                    .unwrap_or(ConnectionState::Connected),
+                Err(_) => ConnectionState::StreamingUnavailable,
+            };
+        (state, expires_in_days)
     }
     pub async fn enroll(
         &self,
@@ -586,28 +712,45 @@ impl Adapter {
                 .map_err(|error| anyhow::anyhow!(credential_error("remove", &error)))?;
             return Ok(key);
         }
-        let pending = if let Some(attempt) = saved.filter(|a| a.endpoint == endpoint) {
-            attempt.pending
-        } else {
+        async fn start_enrollment(
+            url: ServerUrl,
+            trust: Option<&str>,
+        ) -> Result<PendingEnrollment> {
             if let Some(material) = trust {
                 let mut pairing: Pairing =
-                    serde_json::from_str(&material).unwrap_or_else(|_| Pairing {
+                    serde_json::from_str(material).unwrap_or_else(|_| Pairing {
                         server_id: ids::ServerId::new(),
                         certificate_sha256: ids::Digest::sha256(material.as_bytes()).hex,
-                        certificate_pem: material,
+                        certificate_pem: material.to_owned(),
                         endpoints: vec![],
                     });
                 let client = pairing.lan_client()?;
                 let mut pending = PendingEnrollment::start(&client, url, "Trash Amp").await?;
                 pairing.server_id = pending.server_id();
                 pending.pin(pairing)?;
-                pending
+                Ok(pending)
             } else {
                 let client = collector_client::system_https_client()?;
-                PendingEnrollment::start_system_https(&client, url, "Trash Amp").await?
+                Ok(PendingEnrollment::start_system_https(&client, url, "Trash Amp").await?)
             }
+        }
+        let (mut pending, mut resumed) = match saved.filter(|a| a.endpoint == endpoint) {
+            Some(attempt) if attempt.pending.start.expires_at.timestamp() > now() as i64 => {
+                (attempt.pending, true)
+            }
+            Some(_) => {
+                let _ = entry.delete_credential();
+                (
+                    start_enrollment(url.clone(), trust.as_deref()).await?,
+                    false,
+                )
+            }
+            None => (
+                start_enrollment(url.clone(), trust.as_deref()).await?,
+                false,
+            ),
         };
-        let client = pending.client()?;
+        let mut client = pending.client()?;
         entry
             .set_password(&serde_json::to_string(&Attempt {
                 endpoint: endpoint.clone(),
@@ -622,14 +765,72 @@ impl Adapter {
                 let _ = entry.delete_credential();
                 bail!("Enrollment cancelled")
             }
-            let status = pending.status(&client, false).await?;
-            match status.phase {
-                api::EnrollmentPhase::Approved | api::EnrollmentPhase::Issued => break,
-                api::EnrollmentPhase::Cancelled | api::EnrollmentPhase::Expired => {
+            if pending.start.expires_at.timestamp() <= now() as i64 {
+                let _ = entry.delete_credential();
+                bail!("Enrollment expired or cancelled")
+            }
+            match pending.status(&client, false).await {
+                Ok(status) => match status.phase {
+                    api::EnrollmentPhase::Approved | api::EnrollmentPhase::Issued => break,
+                    api::EnrollmentPhase::Cancelled | api::EnrollmentPhase::Expired => {
+                        let _ = entry.delete_credential();
+                        if resumed {
+                            pending = start_enrollment(url.clone(), trust.as_deref()).await?;
+                            client = pending.client()?;
+                            entry
+                                .set_password(&serde_json::to_string(&Attempt {
+                                    endpoint: endpoint.clone(),
+                                    pending: pending.clone(),
+                                    completed: None,
+                                })?)
+                                .map_err(|error| {
+                                    anyhow::anyhow!(credential_error("save", &error))
+                                })?;
+                            progress(pending.start.verification_url.clone());
+                            resumed = false;
+                            continue;
+                        }
+                        bail!("Enrollment expired or cancelled")
+                    }
+                    _ => {
+                        resumed = false;
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                },
+                Err(
+                    ids::Error::EnrollmentExpired
+                    | ids::Error::EnrollmentCancelled
+                    | ids::Error::Unauthenticated
+                    | ids::Error::NotFound,
+                ) => {
                     let _ = entry.delete_credential();
+                    if resumed {
+                        pending = start_enrollment(url.clone(), trust.as_deref()).await?;
+                        client = pending.client()?;
+                        entry
+                            .set_password(&serde_json::to_string(&Attempt {
+                                endpoint: endpoint.clone(),
+                                pending: pending.clone(),
+                                completed: None,
+                            })?)
+                            .map_err(|error| anyhow::anyhow!(credential_error("save", &error)))?;
+                        progress(pending.start.verification_url.clone());
+                        resumed = false;
+                        continue;
+                    }
                     bail!("Enrollment expired or cancelled")
                 }
-                _ => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                // Mobile browsers background the app during approval and can drop
+                // in-flight sockets; retry transient transport errors until approved,
+                // expired, or cancelled.
+                Err(ids::Error::Unavailable(_)) => {
+                    resumed = false;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(error) => {
+                    let _ = entry.delete_credential();
+                    return Err(error.into());
+                }
             }
         }
         let credential = pending.clone().complete(&client).await?;
@@ -754,6 +955,19 @@ impl Adapter {
         });
         let client = self.client(key)?;
         remote_read(cancelled, client.principal()).await?;
+        check(cancelled)?;
+        match remote_read(cancelled, self.renew_if_needed(key, &client)).await {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ids::Error>(),
+                    Some(ids::Error::CredentialRevoked | ids::Error::Unauthenticated)
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
         check(cancelled)?;
         let collections = remote_read(cancelled, client.collections()).await?;
         let summary = remote_read(

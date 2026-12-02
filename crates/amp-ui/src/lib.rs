@@ -166,6 +166,9 @@ fn activate_music_source(
     }
     ui.set_collector_active(source.provider == "collector");
     ui.set_collector_online(false);
+    ui.set_collector_signing_in(false);
+    ui.set_collector_auth_required(false);
+    ui.set_collector_auth_message("".into());
     ui.set_connection_kind(ConnectionKind::Disconnected);
     ui.set_device_library_active(source.provider == "apple-library");
     ui.set_list_cards(ModelRc::default());
