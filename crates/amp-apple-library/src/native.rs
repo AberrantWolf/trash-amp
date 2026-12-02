@@ -152,7 +152,6 @@ pub fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<ExternalCatalog
         let library = library()?;
         let items: Retained<NSArray<AnyObject>> = msg_send![&*library, allMediaItems];
         let mut records = Vec::new();
-        let artwork = BTreeMap::new();
         for item in items.to_vec() {
             if cancelled() {
                 bail!("Music library operation cancelled");
@@ -220,7 +219,9 @@ pub fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<ExternalCatalog
                 },
             });
         }
-        let _ = root;
+        let album_ids: std::collections::BTreeSet<_> =
+            records.iter().map(|r| r.album_id.as_str()).collect();
+        let artwork = cached_artwork(root, &album_ids);
         Ok(catalog(records, artwork))
     })
 }
@@ -427,6 +428,14 @@ fn save_artwork(root: &Path, id: &str, data: &objc2_foundation::NSData) -> Resul
     }
     let bytes = data.to_vec();
     let digest = format!("{:x}", Sha256::digest(&bytes));
+    let directory = root.join("artwork");
+    let name = encode_album_id(id);
+    // Content-addressed paths keep a canceled older artwork job from replacing
+    // bytes referenced by a newer accepted catalog or the current Now Playing.
+    let path = directory.join(format!("{name}-{digest}.png"));
+    if path.is_file() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
@@ -434,16 +443,7 @@ fn save_artwork(root: &Path, id: &str, data: &objc2_foundation::NSData) -> Resul
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode()?.thumbnail(512, 512);
-    let directory = root.join("artwork");
     std::fs::create_dir_all(&directory)?;
-    let name: String = id
-        .bytes()
-        .flat_map(|b| format!("{b:02x}").into_bytes())
-        .map(char::from)
-        .collect();
-    // Content-addressed paths keep a canceled older artwork job from replacing
-    // bytes referenced by a newer accepted catalog or the current Now Playing.
-    let path = directory.join(format!("{name}-{digest}.png"));
     static NEXT_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = directory.join(format!(
@@ -463,20 +463,28 @@ pub fn artwork(
     root: &Path,
     data: &ExternalCatalog,
     cancelled: &dyn Fn() -> bool,
+    publish: &dyn Fn(BTreeMap<String, String>),
 ) -> Result<BTreeMap<String, String>> {
     if cancelled() || !authorized() {
         return Ok(BTreeMap::new());
     }
+    let album_ids: std::collections::BTreeSet<_> = data
+        .library
+        .albums
+        .iter()
+        .map(|a| a.id.item.as_str())
+        .collect();
+    let mut artwork = cached_artwork(root, &album_ids);
+    if !artwork.is_empty() {
+        publish(artwork.clone());
+    }
+    if artwork.len() == album_ids.len() {
+        return Ok(artwork);
+    }
     objc2::rc::autoreleasepool(|_| unsafe {
         let library = library()?;
         let items: Retained<NSArray<AnyObject>> = msg_send![&*library, allMediaItems];
-        let album_ids: std::collections::BTreeSet<_> = data
-            .library
-            .albums
-            .iter()
-            .map(|a| a.id.item.as_str())
-            .collect();
-        let mut artwork = BTreeMap::new();
+        let mut batcher = ArtworkBatcher::new(publish);
         for item in items.to_vec() {
             if cancelled() || !authorized() {
                 break;
@@ -497,9 +505,11 @@ pub fn artwork(
                     && let Ok(path) = save_artwork(root, &id, &bytes)
                 {
                     artwork.insert(id, path);
+                    batcher.note_added(&artwork);
                 }
             }
         }
+        batcher.flush(&artwork);
         Ok(artwork)
     })
 }

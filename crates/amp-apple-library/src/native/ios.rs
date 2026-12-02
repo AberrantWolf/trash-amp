@@ -30,7 +30,6 @@ pub fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<ExternalCatalog
     }
     objc2::rc::autoreleasepool(|_| unsafe {
         let mut records = Vec::new();
-        let artwork = BTreeMap::new();
         for item in query(None)?.to_vec() {
             if cancelled() {
                 bail!("Music library operation cancelled");
@@ -75,7 +74,9 @@ pub fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<ExternalCatalog
                 },
             });
         }
-        let _ = root;
+        let album_ids: std::collections::BTreeSet<_> =
+            records.iter().map(|r| r.album_id.as_str()).collect();
+        let artwork = cached_artwork(root, &album_ids);
         Ok(catalog(records, artwork))
     })
 }
@@ -119,34 +120,55 @@ pub fn artwork(
     root: &Path,
     data: &ExternalCatalog,
     cancelled: &dyn Fn() -> bool,
+    publish: &dyn Fn(BTreeMap<String, String>),
 ) -> Result<BTreeMap<String, String>> {
-    let mut artwork = BTreeMap::new();
-    for album in &data.library.albums {
+    if cancelled() || !authorized() {
+        return Ok(BTreeMap::new());
+    }
+    let album_ids: std::collections::BTreeSet<_> = data
+        .library
+        .albums
+        .iter()
+        .map(|a| a.id.item.as_str())
+        .collect();
+    let mut artwork = cached_artwork(root, &album_ids);
+    if !artwork.is_empty() {
+        publish(artwork.clone());
+    }
+    if artwork.len() == album_ids.len() {
+        return Ok(artwork);
+    }
+    let items = objc2::rc::autoreleasepool(|_| unsafe { query(None) })?;
+    let mut batcher = ArtworkBatcher::new(publish);
+    for item in items.to_vec() {
         if cancelled() || !authorized() {
             break;
         }
         objc2::rc::autoreleasepool(|_| unsafe {
-            for track in &album.tracks {
-                let Some(item) = query(Some(&track.id.item))
-                    .ok()
-                    .and_then(|items| items.firstObject())
-                else {
-                    continue;
-                };
-                let art: Option<Retained<AnyObject>> = msg_send![&*item, artwork];
-                let Some(art) = art else { continue };
-                let image: Option<Retained<AnyObject>> =
-                    msg_send![&*art, imageWithSize: Size { width: 512.0, height: 512.0 }];
-                let Some(image) = image else { continue };
-                let bytes = UIImagePNGRepresentation(Retained::as_ptr(&image));
-                if let Some(bytes) = bytes.as_ref()
-                    && let Ok(path) = save_artwork(root, &album.id.item, bytes)
-                {
-                    artwork.insert(album.id.item.clone(), path);
-                    break;
-                }
+            let id = identifier(&item, false);
+            let raw_album_id = identifier(&item, true);
+            let album_id = if raw_album_id == "0" {
+                format!("item:{id}")
+            } else {
+                raw_album_id
+            };
+            if !album_ids.contains(album_id.as_str()) || artwork.contains_key(&album_id) {
+                return;
+            }
+            let art: Option<Retained<AnyObject>> = msg_send![&*item, artwork];
+            let Some(art) = art else { return };
+            let image: Option<Retained<AnyObject>> =
+                msg_send![&*art, imageWithSize: Size { width: 512.0, height: 512.0 }];
+            let Some(image) = image else { return };
+            let bytes = UIImagePNGRepresentation(Retained::as_ptr(&image));
+            if let Some(bytes) = bytes.as_ref()
+                && let Ok(path) = save_artwork(root, &album_id, bytes)
+            {
+                artwork.insert(album_id, path);
+                batcher.note_added(&artwork);
             }
         });
     }
+    batcher.flush(&artwork);
     Ok(artwork)
 }
