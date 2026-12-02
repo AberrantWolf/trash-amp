@@ -86,6 +86,23 @@ class WorkspaceBoundariesTest(unittest.TestCase):
             f"All junk-libs-* workspace dependencies must share one git rev, found: {revs}",
         )
 
+    def test_collector_crates_share_single_revision(self) -> None:
+        manifest = tomllib.loads(
+            (ROOT / "crates" / "amp-collector" / "Cargo.toml").read_text(encoding="utf-8")
+        )
+        revs = {}
+        for section in ("dependencies", "dev-dependencies"):
+            for name, spec in manifest.get(section, {}).items():
+                if name.startswith("collector-") and isinstance(spec, dict) and "rev" in spec:
+                    revs[name] = spec["rev"]
+        self.assertTrue(revs, "Expected collector-* dependencies in amp-collector")
+        unique_revs = set(revs.values())
+        self.assertEqual(
+            len(unique_revs),
+            1,
+            f"All collector-* dependencies must share one git rev, found: {revs}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

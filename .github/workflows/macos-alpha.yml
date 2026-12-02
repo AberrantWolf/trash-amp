@@ -26,6 +26,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_BUILD_JOBS: '2'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
   MACOSX_DEPLOYMENT_TARGET: '15.0'
   REQUIRE_MACOS_NOTARIZATION: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.notarize) }}
 
@@ -56,18 +58,18 @@ jobs:
         if: steps.reuse.outputs.archive == ''
         with:
           cache-on-failure: true
-      - name: Install native audio build and test tools
-        if: steps.reuse.outputs.validated != 'true'
-        run: |
-          command -v cmake || brew install cmake
-          command -v flac || brew install flac
-          command -v ffmpeg || brew install ffmpeg
       - name: Check formatting
         if: steps.reuse.outputs.validated != 'true'
         run: cargo fmt --all --check
       - name: Test release tooling
         if: steps.reuse.outputs.validated != 'true'
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Install native audio build and test tools
+        if: steps.reuse.outputs.validated != 'true'
+        run: |
+          command -v cmake || brew install cmake
+          command -v flac || brew install flac
+          command -v ffmpeg || brew install ffmpeg
       - name: Clippy
         if: steps.reuse.outputs.validated != 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -165,7 +167,7 @@ jobs:
       - name: Check the iOS app and its test targets
         run: |
           export SDKROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-          cargo check --locked -p trash-amp-ios --target aarch64-apple-ios-sim --all-targets
+          cargo clippy --locked -p trash-amp-ios --target aarch64-apple-ios-sim --all-targets -- -D warnings
 
   linux:
     name: Validate and package Linux (.deb)
@@ -191,8 +193,8 @@ jobs:
         run: cargo test --workspace --locked
       - name: Install packaging tools
         run: |
-          cargo install --locked cargo-deb --version '^3'
-          cargo install --locked cargo-about --version 0.9.2 --features cli
+          command -v cargo-deb >/dev/null || cargo install --locked cargo-deb --version '^3'
+          command -v cargo-about >/dev/null || cargo install --locked cargo-about --version 0.9.2 --features cli
       - name: Build the .deb
         id: package
         env:

@@ -1502,7 +1502,8 @@ impl Worker {
                 }
             }
             Command::SessionBookmark(bookmark) => {
-                if self.store.save_session_bookmark(&bookmark).is_ok() {
+                let saved = self.store.save_session_bookmark(&bookmark).is_ok();
+                if saved {
                     self.state.session_bookmark = Some(bookmark);
                 }
             }
