@@ -737,6 +737,23 @@ fn wire_album_track_keyboard(ui: &PlayerWindow) {
     });
 }
 
+pub(crate) fn show_blocked_track(ui: &PlayerWindow, track: &Track) -> bool {
+    let Some(reason) = track.playback_block() else {
+        return false;
+    };
+    ui.set_status(reason.into());
+    if track.blocked_reason == Some(amp_core::PlaybackBlockReason::NotLocal)
+        && track.id.provider == "apple-library"
+    {
+        ui.set_error_title("Not on this device".into());
+        ui.set_error_message(
+            "This track is in your Device Music Library, but its audio file is not downloaded on this device. Apple does not allow other apps to download music for you.\n\nTo play it in Trash Amp, open the Music app and download the album or song (for iTunes Store purchases or synced cloud music), or sync DRM-free music onto this device from a computer."
+                .into(),
+        );
+    }
+    true
+}
+
 fn start(ui: &PlayerWindow, state: &mut State, index: usize) {
     let Some(selected) = state.selected else {
         return;
@@ -749,8 +766,7 @@ fn start(ui: &PlayerWindow, state: &mut State, index: usize) {
         ui.set_status("Choose a source disc before playing this album".into());
         return;
     }
-    if let Some(reason) = tracks[index].playback_block() {
-        ui.set_status(reason.into());
+    if show_blocked_track(ui, &tracks[index]) {
         return;
     }
     state.playback.play_album(tracks, index);
@@ -877,8 +893,10 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
                 music_access_settings_url,
                 Box::new(move |result| {
                     if let Err(error) = result {
-                        let _ = weak
-                            .upgrade_in_event_loop(move |ui| ui.set_error_message(error.into()));
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            ui.set_error_title("Unable to open settings".into());
+                            ui.set_error_message(error.into());
+                        });
                     }
                 }),
             );
@@ -1009,11 +1027,19 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
         });
     }
     {
+        let weak = ui.as_weak();
         let state = state.clone();
         ui.on_play_album(move || {
             let s = state.borrow();
             if let Some(index) = s.selected {
-                s.playback.play_album_start(displayed_tracks(&s, index));
+                let tracks = displayed_tracks(&s, index);
+                if tracks.iter().all(|t| t.playback_block().is_some()) {
+                    if let (Some(ui), Some(first)) = (weak.upgrade(), tracks.first()) {
+                        show_blocked_track(&ui, first);
+                    }
+                    return;
+                }
+                s.playback.play_album_start(tracks);
             }
         });
     }

@@ -818,8 +818,7 @@ fn play_one(ui: &PlayerWindow, s: &mut State, target: &Target) {
     let Some(track) = resolve_track(s, target) else {
         return;
     };
-    if let Some(reason) = track.playback_block() {
-        ui.set_status(reason.into());
+    if show_blocked_track(ui, &track) {
         return;
     }
     s.playback.play_track(track);
@@ -866,8 +865,7 @@ fn context_tracks(s: &State, detail: bool, index: usize) -> Vec<Track> {
         .collect()
 }
 pub(super) fn enqueue_track(ui: &PlayerWindow, s: &mut State, track: Track) {
-    if let Some(reason) = track.playback_block() {
-        ui.set_status(reason.into());
+    if show_blocked_track(ui, &track) {
         return;
     }
     s.playback.enqueue(track);
