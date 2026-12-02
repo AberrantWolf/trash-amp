@@ -32,6 +32,7 @@ pub struct Snapshot {
     pub artwork: Arc<BTreeMap<String, String>>,
     pub folders: Arc<[SavedFolder]>,
     pub preferences: Preferences,
+    pub session_bookmark: Option<amp_core::SessionBookmark>,
     pub source: Source,
     pub sources: Arc<[SourceDescriptor]>,
     pub requested_source: Option<String>,
@@ -141,6 +142,9 @@ impl Catalog {
         self.network
             .store(preferences.automatic_metadata, Ordering::Release);
         self.send(Command::Preferences(preferences));
+    }
+    pub fn save_session_bookmark(&self, bookmark: amp_core::SessionBookmark) {
+        self.send(Command::SessionBookmark(bookmark));
     }
     /// Run only on accepted local selection, never on the rendering thread.
     /// Serialize provider settings/receipt persistence alongside catalog commits.
@@ -331,6 +335,7 @@ impl CatalogService {
         // connection and all subsequent reads/writes move to the catalog worker.
         let store = Store::open(path)?;
         let preferences = store.preferences()?;
+        let session_bookmark = store.session_bookmark().ok().flatten();
         let state = Snapshot {
             generation: 0,
             library_revision: 0,
@@ -339,6 +344,7 @@ impl CatalogService {
             artwork: Arc::default(),
             folders: store.saved_folders()?.into(),
             preferences: preferences.clone(),
+            session_bookmark,
             source: Source::Local,
             sources: Arc::from([]),
             requested_source: None,
@@ -443,6 +449,7 @@ enum Command {
         Result<Album>,
     ),
     Preferences(Preferences),
+    SessionBookmark(amp_core::SessionBookmark),
     LocalCommit(SelectionCommit),
     Persist(Box<dyn FnOnce() -> Result<()> + Send>),
     External(
@@ -1492,6 +1499,11 @@ impl Worker {
                         "Settings saved. Reopen for dump selection or new metadata lookups.".into(),
                     ),
                     Err(error) => self.notice(format!("Could not save settings: {error}")),
+                }
+            }
+            Command::SessionBookmark(bookmark) => {
+                if self.store.save_session_bookmark(&bookmark).is_ok() {
+                    self.state.session_bookmark = Some(bookmark);
                 }
             }
             Command::Persist(operation) => {

@@ -81,6 +81,12 @@ impl Store {
         preferences.audio_processing = preferences.audio_processing.normalized();
         self.put("preferences", &preferences)
     }
+    pub fn session_bookmark(&self) -> Result<Option<SessionBookmark>> {
+        self.get("session_bookmark")
+    }
+    pub fn save_session_bookmark(&self, bookmark: &SessionBookmark) -> Result<()> {
+        self.put("session_bookmark", bookmark)
+    }
     pub fn library(&self) -> Result<Option<Library>> {
         match self.get::<String>("active_folder")? {
             Some(id) => self.library_by_id(&id),

@@ -1058,6 +1058,129 @@ pub(super) fn mode_changed(ui: &PlayerWindow, s: &mut State) {
     render_browser(ui, s);
 }
 
+fn target_to_view(target: &Target) -> amp_core::ViewTarget {
+    match target {
+        Target::Album(id) => amp_core::ViewTarget::Album(id.clone()),
+        Target::Artist(name) => amp_core::ViewTarget::Artist(name.clone()),
+        Target::Track { album, track } => amp_core::ViewTarget::Track {
+            album: album.clone(),
+            track: track.clone(),
+        },
+    }
+}
+
+fn view_to_target(target: &amp_core::ViewTarget) -> Target {
+    match target {
+        amp_core::ViewTarget::Album(id) => Target::Album(id.clone()),
+        amp_core::ViewTarget::Artist(name) => Target::Artist(name.clone()),
+        amp_core::ViewTarget::Track { album, track } => Target::Track {
+            album: album.clone(),
+            track: track.clone(),
+        },
+    }
+}
+
+const MAX_TRAIL_ENTRIES: usize = 16;
+
+pub(super) fn export_view(ui: &PlayerWindow, s: &State) -> amp_core::ViewBookmark {
+    let mode = if ui.get_settings() {
+        amp_core::ViewMode::Settings
+    } else if ui.get_lists_open() {
+        amp_core::ViewMode::Lists
+    } else if ui.get_home() {
+        amp_core::ViewMode::Home
+    } else {
+        amp_core::ViewMode::Library
+    };
+    let selected_album = s
+        .selected
+        .and_then(|i| s.library.albums.get(i))
+        .map(|a| a.id.clone());
+    let start = s.browser.history.len().saturating_sub(MAX_TRAIL_ENTRIES);
+    let trail = s.browser.history[start..]
+        .iter()
+        .map(|loc| amp_core::ViewTrailEntry {
+            query: loc.query.clone(),
+            section: loc.section,
+            detail: loc.detail.as_ref().map(target_to_view),
+            selected_track: loc.selected_track,
+            show_library: loc.show_library,
+            selected_result: loc.selected_result.as_ref().map(target_to_view),
+        })
+        .collect();
+    amp_core::ViewBookmark {
+        mode,
+        selected_album,
+        selected_track: ui.get_selected_track(),
+        show_library: ui.get_show_library(),
+        show_queue: ui.get_show_queue(),
+        query: s.browser.query.clone(),
+        detail: s.browser.detail.as_ref().map(target_to_view),
+        trail,
+    }
+}
+
+pub(super) fn restore_view(ui: &PlayerWindow, s: &mut State, view: &amp_core::ViewBookmark) {
+    let start = view.trail.len().saturating_sub(MAX_TRAIL_ENTRIES);
+    s.browser.history = view.trail[start..]
+        .iter()
+        .map(|entry| Location {
+            query: entry.query.clone(),
+            section: entry.section,
+            detail: entry.detail.as_ref().map(view_to_target),
+            browser_y: 0.0,
+            detail_y: 0.0,
+            track_y: 0.0,
+            selected_track: entry.selected_track,
+            show_library: entry.show_library,
+            selected_result: entry.selected_result.as_ref().map(view_to_target),
+        })
+        .collect();
+    ui.set_can_back(!s.browser.history.is_empty());
+
+    s.browser.query = view.query.clone();
+    ui.set_search_text(view.query.as_str().into());
+    if let Some(detail) = &view.detail {
+        let target = view_to_target(detail);
+        s.browser.detail = Some(target.clone());
+        show_target(ui, s, &target);
+    } else if let Some(album_id) = &view.selected_album
+        && let Some(index) = s.library.albums.iter().position(|a| &a.id == album_id)
+    {
+        select(ui, s, index);
+        let track_count = ui.get_tracks().row_count() as i32;
+        if view.selected_track >= 0 && view.selected_track < track_count {
+            ui.set_selected_track(view.selected_track);
+        }
+    }
+    render_browser(ui, s);
+
+    match view.mode {
+        amp_core::ViewMode::Home => {
+            ui.set_home(true);
+            ui.set_lists_open(false);
+            ui.set_settings(false);
+        }
+        amp_core::ViewMode::Library => {
+            ui.set_home(false);
+            ui.set_lists_open(false);
+            ui.set_settings(false);
+            ui.set_show_library(view.show_library);
+            ui.set_show_queue(view.show_queue);
+        }
+        amp_core::ViewMode::Lists => {
+            ui.set_home(false);
+            ui.set_lists_open(true);
+            ui.set_settings(false);
+        }
+        amp_core::ViewMode::Settings => {
+            ui.set_home(false);
+            ui.set_lists_open(false);
+            ui.set_settings(true);
+        }
+    }
+}
+
 impl Drop for Browser {
     fn drop(&mut self) {
         self.search_cancel

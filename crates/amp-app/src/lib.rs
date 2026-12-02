@@ -49,6 +49,9 @@ pub struct UnplayableTrack {
 pub struct Snapshot {
     pub current: Option<Track>,
     pub up_next: Arc<[Track]>,
+    pub sequence: Arc<[Track]>,
+    pub track_index: usize,
+    pub explicit_start: usize,
     /// Failed entries retained for this sequence, including tracks already skipped.
     pub unplayable: Arc<[UnplayableTrack]>,
     pub playing: bool,
@@ -159,6 +162,7 @@ enum Command {
     BufferSeconds(u32),
     Processing(AudioProcessingSettings),
     DefaultAlbum(Option<(Vec<Track>, bool)>),
+    RestoreBookmark(amp_core::PlaybackBookmark),
     Album(Vec<Track>, usize),
     AlbumStart(Vec<Track>),
     Track(Track),
@@ -210,6 +214,11 @@ impl Playback {
     }
     pub fn set_default_album(&self, tracks: Option<(Vec<Track>, bool)>) {
         self.send(Command::DefaultAlbum(tracks));
+    }
+    /// Stage a saved playback bookmark paused without activating audio output.
+    /// Ignored if playback has already started.
+    pub fn restore_bookmark(&self, bookmark: amp_core::PlaybackBookmark) {
+        self.send(Command::RestoreBookmark(bookmark));
     }
     pub fn play_album(&self, tracks: Vec<Track>, start: usize) {
         self.send(Command::Album(tracks, start));
@@ -383,6 +392,7 @@ struct Worker {
     last_media: Option<MediaIdentity>,
     albums: BTreeMap<TrackKey, Arc<NowPlayingAlbum>>,
     up_next: Arc<[Track]>,
+    sequence_snapshot: Arc<[Track]>,
     queue_dirty: bool,
     unplayable: BTreeMap<TrackKey, String>,
     unplayable_snapshot: Arc<[UnplayableTrack]>,
@@ -431,6 +441,7 @@ impl Worker {
             last_media: None,
             albums: BTreeMap::new(),
             up_next: Arc::from([]),
+            sequence_snapshot: Arc::from([]),
             queue_dirty: true,
             unplayable: BTreeMap::new(),
             unplayable_snapshot: Arc::from([]),
@@ -519,6 +530,10 @@ impl Worker {
                 self.default_album = album;
                 Ok(())
             }
+            Command::RestoreBookmark(bookmark) => {
+                self.restore_bookmark(bookmark);
+                Ok(())
+            }
             Command::Album(tracks, start) => self.play_album(tracks, start),
             Command::AlbumStart(tracks) => {
                 match tracks.iter().position(|t| t.playback_block().is_none()) {
@@ -587,6 +602,8 @@ impl Worker {
                 if let Some(engine) = &self.engine {
                     self.queue.sequence.push(track.clone());
                     engine.append(vec![track]);
+                } else if !self.queue.sequence.is_empty() {
+                    self.queue.sequence.push(track);
                 } else {
                     self.queue.pending.push(track);
                 }
@@ -605,6 +622,12 @@ impl Worker {
                         Ok(update) => self.accept_edit(update),
                         Err(error) => self.notice(error.to_string()),
                     }
+                } else if !self.queue.sequence.is_empty() {
+                    let keep = self
+                        .queue
+                        .explicit_start
+                        .max(self.clock.track.saturating_add(1));
+                    self.queue.sequence.truncate(keep);
                 }
                 self.queue_dirty = true;
                 Ok(())
@@ -752,6 +775,37 @@ impl Worker {
                 .filter(|(i, t)| *i <= index || t.id.provider != provider)
                 .count();
             self.accept_edit(update);
+        } else {
+            let current_revoked = self
+                .queue
+                .sequence
+                .get(self.clock.track)
+                .is_some_and(|t| t.id.provider == provider);
+            if current_revoked {
+                self.queue.sequence.clear();
+                self.queue.explicit_start = 0;
+                self.clock.track = 0;
+                self.clock.seconds = 0.0;
+                self.clock.playing = false;
+            } else {
+                let before_current = self
+                    .queue
+                    .sequence
+                    .iter()
+                    .take(self.clock.track)
+                    .filter(|t| t.id.provider != provider)
+                    .count();
+                let before_explicit = self
+                    .queue
+                    .sequence
+                    .iter()
+                    .take(self.queue.explicit_start)
+                    .filter(|t| t.id.provider != provider)
+                    .count();
+                self.queue.sequence.retain(|t| t.id.provider != provider);
+                self.clock.track = before_current;
+                self.queue.explicit_start = before_explicit;
+            }
         }
         if self
             .queue
@@ -885,6 +939,54 @@ impl Worker {
         tracks.extend(self.queue.pending.iter().cloned());
         self.replace(tracks, start, len)
     }
+    fn restore_bookmark(&mut self, bookmark: amp_core::PlaybackBookmark) {
+        if self.engine.is_some() || !self.queue.sequence.is_empty() {
+            return;
+        }
+        let original_len = bookmark.tracks.len();
+        let requested_index = bookmark.index.min(original_len.saturating_sub(1));
+        let requested_explicit = bookmark
+            .explicit_start
+            .unwrap_or(original_len)
+            .min(original_len);
+        let mut tracks = Vec::with_capacity(original_len);
+        let mut start = None;
+        let mut explicit_start = 0;
+        for (i, track) in bookmark.tracks.into_iter().enumerate() {
+            if track.playback_block().is_some() {
+                continue;
+            }
+            if i < requested_explicit {
+                explicit_start += 1;
+            }
+            if i == requested_index {
+                start = Some(tracks.len());
+            }
+            tracks.push(track);
+        }
+        if tracks.is_empty() {
+            return;
+        }
+        let start = start.unwrap_or(0).min(tracks.len() - 1);
+        let duration = tracks[start].duration_seconds.max(0.0);
+        let seconds = if bookmark.seconds.is_finite() {
+            if duration > 0.0 {
+                bookmark.seconds.clamp(0.0, duration)
+            } else {
+                bookmark.seconds.max(0.0)
+            }
+        } else {
+            0.0
+        };
+        self.queue.sequence = tracks;
+        self.queue.explicit_start = explicit_start;
+        self.queue.pending.clear();
+        self.clock.track = start;
+        self.clock.seconds = seconds;
+        self.clock.playing = false;
+        self.clock.level = 0.0;
+        self.queue_dirty = true;
+    }
     fn transport(&mut self, transport: Transport) -> Result<()> {
         if matches!(transport, Transport::Play | Transport::Toggle)
             && self.queue.sequence.is_empty()
@@ -902,6 +1004,61 @@ impl Worker {
             return self.play_album(tracks, start);
         }
         if self.engine.is_none() {
+            if self.queue.sequence.is_empty() {
+                return Ok(());
+            }
+            match transport {
+                Transport::Play | Transport::Toggle => {
+                    let tracks = self.queue.sequence.clone();
+                    let start = self.clock.track.min(tracks.len().saturating_sub(1));
+                    let seconds = self.clock.seconds;
+                    let explicit_start = self.queue.explicit_start;
+                    self.replace(tracks, start, explicit_start)?;
+                    if seconds > 0.5
+                        && let Some(engine) = &self.engine
+                    {
+                        engine.seek(seconds);
+                    }
+                }
+                Transport::Pause => {}
+                Transport::Stop => {
+                    self.clock.seconds = 0.0;
+                    self.clock.playing = false;
+                }
+                Transport::Next => {
+                    if self.clock.track + 1 < self.queue.sequence.len() {
+                        self.clock.track += 1;
+                        self.clock.seconds = 0.0;
+                        self.queue_dirty = true;
+                    }
+                }
+                Transport::Previous => {
+                    if self.clock.seconds > 3.0 {
+                        self.clock.seconds = 0.0;
+                    } else if self.clock.track > 0 {
+                        self.clock.track -= 1;
+                        self.clock.seconds = 0.0;
+                        self.queue_dirty = true;
+                    }
+                }
+                Transport::Seek(seconds) if seconds.is_finite() => {
+                    if let Some(track) = self.queue.sequence.get(self.clock.track) {
+                        let duration = track.duration_seconds.max(0.0);
+                        self.clock.seconds = if duration > 0.0 {
+                            seconds.clamp(0.0, duration)
+                        } else {
+                            seconds.max(0.0)
+                        };
+                    }
+                }
+                Transport::SeekFraction(fraction) if fraction.is_finite() => {
+                    if let Some(track) = self.queue.sequence.get(self.clock.track) {
+                        self.clock.seconds =
+                            fraction.clamp(0.0, 1.0) * track.duration_seconds.max(0.0);
+                    }
+                }
+                Transport::Seek(_) | Transport::SeekFraction(_) => {}
+            }
             return Ok(());
         }
         if matches!(transport, Transport::Play)
@@ -1006,6 +1163,7 @@ impl Worker {
         }
         if self.queue_dirty {
             self.up_next = self.queue.remaining(self.clock.track).into();
+            self.sequence_snapshot = self.queue.sequence.clone().into();
             self.unplayable_snapshot = self
                 .queue
                 .sequence
@@ -1027,6 +1185,9 @@ impl Worker {
         let snapshot = Snapshot {
             current: current.clone(),
             up_next: self.up_next.clone(),
+            sequence: self.sequence_snapshot.clone(),
+            track_index: self.clock.track,
+            explicit_start: self.queue.explicit_start,
             unplayable: self.unplayable_snapshot.clone(),
             playing: self.clock.playing,
             seconds: self.clock.seconds,

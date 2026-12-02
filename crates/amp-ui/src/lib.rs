@@ -69,6 +69,7 @@ pub type FileDropCallback = Rc<dyn Fn(FileDropEvent) -> bool>;
 pub type FileDropInstaller = fn(&slint::Window, FileDropCallback);
 
 mod artwork;
+mod bookmark;
 mod browse;
 mod cli;
 mod collector;
@@ -1137,6 +1138,7 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
         });
     }
     let file_load = files::Controller::new(&ui, state.clone(), file_drop);
+    let bookmarks = Rc::new(RefCell::new(bookmark::Tracker::new(&args)));
     let mut last_notice = 0;
     let mut last_catalog_notice = 0;
     const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -1144,6 +1146,7 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
     let timer = Rc::new(slint::Timer::default());
     {
         let state = state.clone();
+        let bookmarks = bookmarks.clone();
         let weak = ui.as_weak();
         let timer_ref = Rc::downgrade(&timer);
         let mut last_layout: Option<(f32, f32, f32)> = None;
@@ -1169,6 +1172,7 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
                 browse::poll(&ui, &mut s);
                 render_catalog(&ui, &mut s, &mut last_catalog_notice);
                 render_playback(&ui, &s, &mut last_notice);
+                bookmarks.borrow_mut().poll(&ui, &mut s);
                 if artwork_changed
                     && let Some(album) = s.selected.and_then(|index| s.library.albums.get(index))
                 {
@@ -1216,6 +1220,11 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
         catalog.enrich_current();
     }
     cli::apply_launch_args(&ui, &state, &args, &*scan)?;
+    bookmarks.borrow_mut().restore_initial(
+        &ui,
+        &mut state.borrow_mut(),
+        catalog.snapshot().session_bookmark,
+    );
     // Create the native session after the window handle exists. The session
     // calls the service directly and publishes via its host dispatcher.
     ui.show()?;
@@ -1228,6 +1237,7 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
         }
     };
     ui.run()?;
+    bookmarks.borrow_mut().flush(&ui, &state.borrow());
     Ok(())
 }
 

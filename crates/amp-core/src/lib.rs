@@ -320,6 +320,63 @@ impl UpNext {
     }
 }
 
+/// Restorable playback position and queue saved across restarts or OS kills.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackBookmark {
+    pub tracks: Vec<Track>,
+    pub index: usize,
+    pub seconds: f64,
+    #[serde(default)]
+    pub explicit_start: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewMode {
+    #[default]
+    Home,
+    Library,
+    Lists,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewTarget {
+    Album(ItemId),
+    Artist(String),
+    Track { album: ItemId, track: ItemId },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewTrailEntry {
+    pub query: String,
+    pub section: Option<usize>,
+    pub detail: Option<ViewTarget>,
+    pub selected_track: i32,
+    pub show_library: bool,
+    pub selected_result: Option<ViewTarget>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewBookmark {
+    pub mode: ViewMode,
+    pub selected_album: Option<ItemId>,
+    pub selected_track: i32,
+    pub show_library: bool,
+    pub show_queue: bool,
+    pub query: String,
+    pub detail: Option<ViewTarget>,
+    #[serde(default)]
+    pub trail: Vec<ViewTrailEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionBookmark {
+    #[serde(default)]
+    pub playback: Option<PlaybackBookmark>,
+    #[serde(default)]
+    pub view: Option<ViewBookmark>,
+}
+
 #[cfg(test)]
 mod preference_tests {
     use super::*;
