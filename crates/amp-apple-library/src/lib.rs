@@ -129,6 +129,86 @@ fn catalog(records: Vec<Record>, artwork: BTreeMap<String, String>) -> ExternalC
         artwork,
     }
 }
+fn encode_album_id(id: &str) -> String {
+    id.bytes()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .map(char::from)
+        .collect()
+}
+
+fn cached_artwork(
+    root: &std::path::Path,
+    album_ids: &std::collections::BTreeSet<&str>,
+) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let directory = root.join("artwork");
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return found;
+    };
+    let encoded: std::collections::HashMap<String, &str> = album_ids
+        .iter()
+        .map(|&id| (encode_album_id(id), id))
+        .collect();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Some((prefix, _)) = stem.split_once('-') else {
+            continue;
+        };
+        if let Some(&id) = encoded.get(prefix)
+            && !found.contains_key(id)
+            && path.is_file()
+        {
+            found.insert(id.to_owned(), path.to_string_lossy().into_owned());
+        }
+    }
+    found
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+struct ArtworkBatcher<'a> {
+    publish: &'a dyn Fn(BTreeMap<String, String>),
+    pending: usize,
+    last_publish: std::time::Instant,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+impl<'a> ArtworkBatcher<'a> {
+    const BATCH_SIZE: usize = 8;
+    const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+    fn new(publish: &'a dyn Fn(BTreeMap<String, String>)) -> Self {
+        Self {
+            publish,
+            pending: 0,
+            last_publish: std::time::Instant::now(),
+        }
+    }
+
+    fn note_added(&mut self, artwork: &BTreeMap<String, String>) {
+        self.pending += 1;
+        if artwork.len() == 1
+            || self.pending >= Self::BATCH_SIZE
+            || self.last_publish.elapsed() >= Self::FLUSH_INTERVAL
+        {
+            self.flush(artwork);
+        }
+    }
+
+    fn flush(&mut self, artwork: &BTreeMap<String, String>) {
+        if self.pending > 0 {
+            (self.publish)(artwork.clone());
+            self.pending = 0;
+            self.last_publish = std::time::Instant::now();
+        }
+    }
+}
+
 impl SourceProvider for Adapter {
     fn descriptors(&self) -> Result<Vec<SourceDescriptor>> {
         Ok(vec![SourceDescriptor {
@@ -145,7 +225,15 @@ impl SourceProvider for Adapter {
         data: &ExternalCatalog,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<BTreeMap<String, String>>> {
-        native::artwork(&self.root, data, cancelled).map(Some)
+        self.artwork_incremental(data, cancelled, &|_| {})
+    }
+    fn artwork_incremental(
+        &self,
+        data: &ExternalCatalog,
+        cancelled: &dyn Fn() -> bool,
+        publish: &dyn Fn(BTreeMap<String, String>),
+    ) -> Result<Option<BTreeMap<String, String>>> {
+        native::artwork(&self.root, data, cancelled, publish).map(Some)
     }
     fn access_status(&self) -> AccessStatus {
         native::access_status()
@@ -238,6 +326,7 @@ mod native {
         _: &std::path::Path,
         _: &ExternalCatalog,
         _: &dyn Fn() -> bool,
+        _: &dyn Fn(BTreeMap<String, String>),
     ) -> Result<BTreeMap<String, String>> {
         Ok(BTreeMap::new())
     }
@@ -337,5 +426,37 @@ mod tests {
                 .to_string()
                 .contains("cancelled")
         );
+    }
+    #[test]
+    fn cached_artwork_matches_encoded_album_ids_and_ignores_unrelated_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("artwork");
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = dir.join(format!("{}-abc123.png", encode_album_id("album-1")));
+        let stale = dir.join(format!("{}-def456.png", encode_album_id("other")));
+        let temp = dir.join(format!("{}-abc123.tmp", encode_album_id("album-1")));
+        std::fs::write(&keep, b"png").unwrap();
+        std::fs::write(&stale, b"png").unwrap();
+        std::fs::write(&temp, b"tmp").unwrap();
+
+        let ids = std::collections::BTreeSet::from(["album-1", "album-2"]);
+        let found = cached_artwork(root.path(), &ids);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.get("album-1").unwrap(), &keep.to_string_lossy());
+    }
+    #[test]
+    fn artwork_batcher_publishes_first_cover_immediately_then_in_batches() {
+        let published = Mutex::new(Vec::<usize>::new());
+        let publish = |map: BTreeMap<String, String>| {
+            published.lock().unwrap().push(map.len());
+        };
+        let mut batcher = ArtworkBatcher::new(&publish);
+        let mut map = BTreeMap::new();
+        for i in 1..=10 {
+            map.insert(format!("album-{i}"), format!("/tmp/{i}.png"));
+            batcher.note_added(&map);
+        }
+        batcher.flush(&map);
+        assert_eq!(*published.lock().unwrap(), vec![1, 9, 10]);
     }
 }

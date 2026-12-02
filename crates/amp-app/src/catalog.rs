@@ -32,6 +32,7 @@ pub struct Snapshot {
     pub artwork: Arc<BTreeMap<String, String>>,
     pub folders: Arc<[SavedFolder]>,
     pub preferences: Preferences,
+    pub session_bookmark: Option<amp_core::SessionBookmark>,
     pub source: Source,
     pub sources: Arc<[SourceDescriptor]>,
     pub requested_source: Option<String>,
@@ -141,6 +142,21 @@ impl Catalog {
         self.network
             .store(preferences.automatic_metadata, Ordering::Release);
         self.send(Command::Preferences(preferences));
+    }
+    pub fn save_session_bookmark(&self, bookmark: amp_core::SessionBookmark) {
+        self.send(Command::SessionBookmark(bookmark));
+    }
+    /// Update only the playback portion of the persisted session bookmark,
+    /// preserving any saved view trail. Safe to call from background threads.
+    pub fn save_playback_bookmark(&self, playback: Option<amp_core::PlaybackBookmark>) {
+        self.send(Command::PlaybackBookmark(playback, None));
+    }
+    /// Synchronously flush the playback portion of the session bookmark to SQLite
+    /// (bounded wait so OS lifecycle callbacks like iOS backgrounding never stall).
+    pub fn flush_playback_bookmark_sync(&self, playback: Option<amp_core::PlaybackBookmark>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Command::PlaybackBookmark(playback, Some(tx)));
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
     }
     /// Run only on accepted local selection, never on the rendering thread.
     /// Serialize provider settings/receipt persistence alongside catalog commits.
@@ -331,6 +347,7 @@ impl CatalogService {
         // connection and all subsequent reads/writes move to the catalog worker.
         let store = Store::open(path)?;
         let preferences = store.preferences()?;
+        let session_bookmark = store.session_bookmark().ok().flatten();
         let state = Snapshot {
             generation: 0,
             library_revision: 0,
@@ -339,6 +356,7 @@ impl CatalogService {
             artwork: Arc::default(),
             folders: store.saved_folders()?.into(),
             preferences: preferences.clone(),
+            session_bookmark,
             source: Source::Local,
             sources: Arc::from([]),
             requested_source: None,
@@ -443,6 +461,11 @@ enum Command {
         Result<Album>,
     ),
     Preferences(Preferences),
+    SessionBookmark(amp_core::SessionBookmark),
+    PlaybackBookmark(
+        Option<amp_core::PlaybackBookmark>,
+        Option<mpsc::SyncSender<()>>,
+    ),
     LocalCommit(SelectionCommit),
     Persist(Box<dyn FnOnce() -> Result<()> + Send>),
     External(
@@ -965,6 +988,9 @@ impl Worker {
                     && self.state.source == Source::External(request.id.clone())
                     && self.source_provider(&request.id)?.cache_allowed() =>
             {
+                if *self.state.artwork == artwork {
+                    return Ok(());
+                }
                 self.store
                     .save_provider_snapshot(&request.id, &self.state.library, &artwork)?;
                 self.state.artwork = Arc::new(artwork);
@@ -1492,6 +1518,23 @@ impl Worker {
                         "Settings saved. Reopen for dump selection or new metadata lookups.".into(),
                     ),
                     Err(error) => self.notice(format!("Could not save settings: {error}")),
+                }
+            }
+            Command::SessionBookmark(bookmark) => {
+                let saved = self.store.save_session_bookmark(&bookmark).is_ok();
+                if saved {
+                    self.state.session_bookmark = Some(bookmark);
+                }
+            }
+            Command::PlaybackBookmark(playback, ack) => {
+                let mut bookmark = self.state.session_bookmark.clone().unwrap_or_default();
+                bookmark.playback = playback;
+                let saved = self.store.save_session_bookmark(&bookmark).is_ok();
+                if saved {
+                    self.state.session_bookmark = Some(bookmark);
+                }
+                if let Some(tx) = ack {
+                    let _ = tx.send(());
                 }
             }
             Command::Persist(operation) => {

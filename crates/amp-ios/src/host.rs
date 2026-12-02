@@ -132,6 +132,45 @@ fn media_controls(
     .map(|session| Box::new(session) as amp_ui::MediaSessionGuard)
 }
 
+fn install_background_bookmark_flush(
+    playback: amp_app::Playback,
+    catalog: amp_app::catalog::Catalog,
+) -> Vec<Retained<objc2::runtime::AnyObject>> {
+    let center: Retained<objc2::runtime::AnyObject> = unsafe {
+        objc2::msg_send![
+            objc2::runtime::AnyClass::get(c"NSNotificationCenter").unwrap(),
+            defaultCenter
+        ]
+    };
+    let names = [
+        "UIApplicationWillResignActiveNotification",
+        "UIApplicationDidEnterBackgroundNotification",
+    ];
+    let mut tokens = Vec::with_capacity(names.len());
+    for name in names {
+        let playback = playback.clone();
+        let catalog = catalog.clone();
+        let block = block2::RcBlock::new(
+            move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                catalog.flush_playback_bookmark_sync(playback.current_bookmark());
+            },
+        );
+        // SAFETY: Notification observer is registered on the default center and its
+        // opaque token is retained for the lifetime of the iOS host process.
+        let token: Retained<objc2::runtime::AnyObject> = unsafe {
+            objc2::msg_send![
+                &*center,
+                addObserverForName: &*NSString::from_str(name),
+                object: None::<&objc2::runtime::AnyObject>,
+                queue: None::<&objc2::runtime::AnyObject>,
+                usingBlock: &*block
+            ]
+        };
+        tokens.push(token);
+    }
+    tokens
+}
+
 pub fn run() -> anyhow::Result<()> {
     let paths = NSSearchPathForDirectoriesInDomains(
         NSSearchPathDirectory::ApplicationSupportDirectory,
@@ -162,6 +201,14 @@ pub fn run() -> anyhow::Result<()> {
         &data_dir.join("library.sqlite3"),
         service.playback(),
     )?;
+    let bookmark_catalog = catalog.catalog();
+    service
+        .playback()
+        .set_bookmark_observer(Some(Arc::new(move |bookmark| {
+            bookmark_catalog.save_playback_bookmark(bookmark);
+        })));
+    let _lifecycle_tokens =
+        install_background_bookmark_flush(service.playback(), catalog.catalog());
     catalog
         .catalog()
         .register_sources(vec![collector.clone(), apple], false);

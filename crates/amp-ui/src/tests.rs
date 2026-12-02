@@ -2119,3 +2119,40 @@ fn home_auth_required_shows_sign_in_again_and_hides_refresh() {
             .is_some()
     );
 }
+#[test]
+fn off_device_apple_track_shows_download_guidance_dialog() {
+    use amp_core::{Availability, ItemId, MediaAccess, PlaybackBlockReason};
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = PlayerWindow::new().unwrap();
+    let mut track = Track {
+        scan_status: None,
+        id: ItemId {
+            library: "apple-library:device".into(),
+            provider: "apple-library".into(),
+            item: "1".into(),
+        },
+        title: "Cloud Song".into(),
+        artist: "Artist".into(),
+        number: 1,
+        disc: 1,
+        duration_seconds: 180.0,
+        availability: Availability::Unavailable,
+        blocked_reason: Some(PlaybackBlockReason::NotLocal),
+        source: None,
+        access: MediaAccess::Managed {
+            provider: "apple-library".into(),
+            item: "1".into(),
+        },
+    };
+    assert!(show_blocked_track(&ui, &track));
+    assert_eq!(ui.get_status(), "Not on this device");
+    assert_eq!(ui.get_error_title(), "Not on this device");
+    assert!(ui.get_error_message().contains("Music app"));
+    assert!(ui.get_error_message().contains("computer"));
+
+    ui.set_error_message("".into());
+    track.blocked_reason = Some(PlaybackBlockReason::Protected);
+    assert!(show_blocked_track(&ui, &track));
+    assert_eq!(ui.get_status(), "Protected music unsupported");
+    assert!(ui.get_error_message().is_empty());
+}

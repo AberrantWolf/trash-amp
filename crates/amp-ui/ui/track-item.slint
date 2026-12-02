@@ -36,7 +36,7 @@ export component TrackItem inherits Rectangle {
                     MenuItem { title: "Choose a list…"; activated => { root.add-to-list(); } }
                 }
             }
-        if root.keyboard-selected: Rectangle { width: 2px; height: 100%; background: Theme.accent; }
+        if root.keyboard-selected && !root.tap-to-play: Rectangle { x: 0px; width: 2px; height: 100%; background: Theme.accent; }
         row := TouchArea {
             x: 42px; width: parent.width - (root.can-add-to-list ? 134px : 90px);
             clicked => { root.select(); if root.tap-to-play { root.play(); } }

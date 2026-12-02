@@ -1012,3 +1012,55 @@ fn pause_gates_rendering_while_app_worker_waits_for_a_queue_edit() {
     assert_eq!(leases.load(Ordering::Acquire), 0);
     assert_eq!(fake.lock().unwrap().resume_gate_counts, [1]);
 }
+
+#[test]
+fn restored_bookmark_stages_paused_and_resumes_at_saved_position() {
+    let fake = Arc::new(Mutex::new(FakeState::default()));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let prep_count = prepares.clone();
+    let f = fake.clone();
+    let service = PlaybackService::with_engine_factory(
+        Arc::new(move || {
+            prep_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
+        Box::new(move |_, _| Ok(Box::new(Fake(f.clone())))),
+    )
+    .unwrap();
+    let playback = service.playback();
+    let t1 = track("1");
+    let mut t2 = track("2");
+    t2.duration_seconds = 240.0;
+    let t3 = track("3");
+
+    playback.restore_bookmark(amp_core::PlaybackBookmark {
+        tracks: vec![t1.clone(), t2.clone(), t3.clone()],
+        index: 1,
+        seconds: 95.5,
+        explicit_start: Some(2),
+    });
+    let snap = settle(&playback);
+    assert!(!snap.playing);
+    assert_eq!(prepares.load(Ordering::Relaxed), 0);
+    assert_eq!(snap.current.as_ref().unwrap().id, t2.id);
+    assert_eq!(snap.track_index, 1);
+    assert!((snap.seconds - 95.5).abs() < 0.01);
+    assert_eq!(snap.sequence.len(), 3);
+    assert_eq!(snap.up_next.len(), 1);
+    assert_eq!(snap.up_next[0].id, t3.id);
+
+    // Seeking while staged updates the bookmark position without starting audio.
+    playback.transport(Transport::Seek(120.0));
+    let snap = settle(&playback);
+    assert!(!snap.playing);
+    assert_eq!(prepares.load(Ordering::Relaxed), 0);
+    assert!((snap.seconds - 120.0).abs() < 0.01);
+
+    // Pressing Play activates the engine, starts the saved queue, and seeks to the saved position.
+    playback.transport(Transport::Play);
+    let snap = settle(&playback);
+    assert!(snap.playing);
+    assert_eq!(prepares.load(Ordering::Relaxed), 1);
+    assert_eq!(snap.current.as_ref().unwrap().id, t2.id);
+    assert!((snap.seconds - 120.0).abs() < 0.01);
+}

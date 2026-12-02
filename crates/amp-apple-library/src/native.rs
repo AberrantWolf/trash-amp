@@ -152,7 +152,6 @@ pub fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<ExternalCatalog
         let library = library()?;
         let items: Retained<NSArray<AnyObject>> = msg_send![&*library, allMediaItems];
         let mut records = Vec::new();
-        let artwork = BTreeMap::new();
         for item in items.to_vec() {
             if cancelled() {
                 bail!("Music library operation cancelled");
@@ -220,7 +219,9 @@ pub fn scan(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<ExternalCatalog
                 },
             });
         }
-        let _ = root;
+        let album_ids: std::collections::BTreeSet<_> =
+            records.iter().map(|r| r.album_id.as_str()).collect();
+        let artwork = cached_artwork(root, &album_ids);
         Ok(catalog(records, artwork))
     })
 }
@@ -417,6 +418,27 @@ pub fn observe(changed: Arc<dyn Fn() + Send + Sync>) -> std::sync::mpsc::Sender<
     stop
 }
 
+fn remove_stale_artwork(directory: &Path, encoded_id: &str, keep: Option<&Path>) {
+    let prefix = format!("{encoded_id}-");
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.is_some_and(|k| k == path) {
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) == Some("png")
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn save_artwork(root: &Path, id: &str, data: &objc2_foundation::NSData) -> Result<String> {
     use sha2::{Digest, Sha256};
     if !authorized() {
@@ -427,6 +449,14 @@ fn save_artwork(root: &Path, id: &str, data: &objc2_foundation::NSData) -> Resul
     }
     let bytes = data.to_vec();
     let digest = format!("{:x}", Sha256::digest(&bytes));
+    let directory = root.join("artwork");
+    let name = encode_album_id(id);
+    // Content-addressed paths keep a canceled older artwork job from replacing
+    // bytes referenced by a newer accepted catalog or the current Now Playing.
+    let path = directory.join(format!("{name}-{digest}.png"));
+    if path.is_file() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
@@ -434,16 +464,7 @@ fn save_artwork(root: &Path, id: &str, data: &objc2_foundation::NSData) -> Resul
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode()?.thumbnail(512, 512);
-    let directory = root.join("artwork");
     std::fs::create_dir_all(&directory)?;
-    let name: String = id
-        .bytes()
-        .flat_map(|b| format!("{b:02x}").into_bytes())
-        .map(char::from)
-        .collect();
-    // Content-addressed paths keep a canceled older artwork job from replacing
-    // bytes referenced by a newer accepted catalog or the current Now Playing.
-    let path = directory.join(format!("{name}-{digest}.png"));
     static NEXT_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = directory.join(format!(
@@ -456,6 +477,7 @@ fn save_artwork(root: &Path, id: &str, data: &objc2_foundation::NSData) -> Resul
         bail!("Music library access denied");
     }
     std::fs::rename(temporary, &path)?;
+    remove_stale_artwork(&directory, &name, Some(&path));
     Ok(path.to_string_lossy().into_owned())
 }
 #[cfg(target_os = "macos")]
@@ -463,20 +485,26 @@ pub fn artwork(
     root: &Path,
     data: &ExternalCatalog,
     cancelled: &dyn Fn() -> bool,
+    publish: &dyn Fn(BTreeMap<String, String>),
 ) -> Result<BTreeMap<String, String>> {
     if cancelled() || !authorized() {
         return Ok(BTreeMap::new());
     }
+    let album_ids: std::collections::BTreeSet<_> = data
+        .library
+        .albums
+        .iter()
+        .map(|a| a.id.item.as_str())
+        .collect();
+    let mut artwork = cached_artwork(root, &album_ids);
+    if !artwork.is_empty() && artwork != data.artwork {
+        publish(artwork.clone());
+    }
     objc2::rc::autoreleasepool(|_| unsafe {
         let library = library()?;
         let items: Retained<NSArray<AnyObject>> = msg_send![&*library, allMediaItems];
-        let album_ids: std::collections::BTreeSet<_> = data
-            .library
-            .albums
-            .iter()
-            .map(|a| a.id.item.as_str())
-            .collect();
-        let mut artwork = BTreeMap::new();
+        let mut resolved = std::collections::BTreeSet::<String>::new();
+        let mut batcher = ArtworkBatcher::new(publish);
         for item in items.to_vec() {
             if cancelled() || !authorized() {
                 break;
@@ -485,9 +513,15 @@ pub fn artwork(
             if kind != 2 {
                 continue;
             }
+            let track_id = object_text(&item, objc2::sel!(persistentID));
             let album: Retained<AnyObject> = msg_send![&*item, album];
-            let id = object_text(&album, objc2::sel!(persistentID));
-            if !album_ids.contains(id.as_str()) || artwork.contains_key(&id) {
+            let raw_album_id = object_text(&album, objc2::sel!(persistentID));
+            let id = if raw_album_id.is_empty() || raw_album_id == "0" {
+                format!("item:{track_id}")
+            } else {
+                raw_album_id
+            };
+            if !album_ids.contains(id.as_str()) || resolved.contains(&id) {
                 continue;
             }
             let art: Option<Retained<AnyObject>> = msg_send![&*item, artwork];
@@ -496,8 +530,25 @@ pub fn artwork(
                 if let Some(bytes) = bytes
                     && let Ok(path) = save_artwork(root, &id, &bytes)
                 {
+                    let changed = artwork.get(&id).map(String::as_str) != Some(path.as_str());
+                    resolved.insert(id.clone());
                     artwork.insert(id, path);
+                    if changed {
+                        batcher.note_added(&artwork);
+                    }
                 }
+            }
+        }
+        if !cancelled() && authorized() {
+            let directory = root.join("artwork");
+            let removed: Vec<String> = artwork
+                .keys()
+                .filter(|id| !resolved.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for id in removed {
+                artwork.remove(&id);
+                remove_stale_artwork(&directory, &encode_album_id(&id), None);
             }
         }
         Ok(artwork)

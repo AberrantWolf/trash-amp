@@ -69,6 +69,7 @@ pub type FileDropCallback = Rc<dyn Fn(FileDropEvent) -> bool>;
 pub type FileDropInstaller = fn(&slint::Window, FileDropCallback);
 
 mod artwork;
+mod bookmark;
 mod browse;
 mod cli;
 mod collector;
@@ -473,6 +474,7 @@ fn render_catalog(ui: &PlayerWindow, state: &mut State, last_notice: &mut u64) {
                 })
         });
         let had_selection = selected_id.is_some();
+        let library_changed = !Arc::ptr_eq(&state.library, &snapshot.library);
         let artwork_changed = state.artwork != snapshot.artwork;
         state.library = snapshot.library.clone();
         let album_keys = state
@@ -495,14 +497,14 @@ fn render_catalog(ui: &PlayerWindow, state: &mut State, last_notice: &mut u64) {
         folder_choices(ui, state);
         if replacement || (had_selection && state.selected.is_none()) {
             albums(ui, state);
-        } else if (changed_selected || artwork_changed)
-            && let Some(index) = state.selected
-        {
+        } else if changed_selected && let Some(index) = state.selected {
             let showing_library = ui.get_show_library();
             let showing_queue = ui.get_show_queue();
+            let showing_artist = ui.get_artist_view();
             select(ui, state, index);
             ui.set_show_library(showing_library);
             ui.set_show_queue(showing_queue);
+            ui.set_artist_view(showing_artist);
             let track = selected_track_id
                 .and_then(|id| {
                     displayed_tracks(state, index)
@@ -511,9 +513,27 @@ fn render_catalog(ui: &PlayerWindow, state: &mut State, last_notice: &mut u64) {
                 })
                 .map_or(-1, |i| i as i32);
             ui.set_selected_track(track);
+        } else if artwork_changed
+            && let Some(album) = state
+                .selected
+                .and_then(|index| state.library.albums.get(index))
+            && !ui.get_artist_view()
+            && !(ui.get_show_queue() && ui.get_adhoc_queue())
+        {
+            ui.set_album_art(
+                state
+                    .artwork
+                    .get(&album.id.item)
+                    .and_then(|path| artwork::load(std::path::Path::new(path)))
+                    .unwrap_or_default(),
+            );
         }
-        browse::set_search_scope(ui, state, None);
-        browse::request_rebuild(ui, state, replacement);
+        if library_changed || replacement {
+            browse::set_search_scope(ui, state, None);
+            browse::request_rebuild(ui, state, replacement);
+        } else if artwork_changed {
+            browse::refresh_artwork(ui, state);
+        }
     }
     state.catalog_revision = snapshot.library_revision;
     state.catalog_replacement = snapshot.replacement_revision;
@@ -737,6 +757,23 @@ fn wire_album_track_keyboard(ui: &PlayerWindow) {
     });
 }
 
+pub(crate) fn show_blocked_track(ui: &PlayerWindow, track: &Track) -> bool {
+    let Some(reason) = track.playback_block() else {
+        return false;
+    };
+    ui.set_status(reason.into());
+    if track.blocked_reason == Some(amp_core::PlaybackBlockReason::NotLocal)
+        && track.id.provider == "apple-library"
+    {
+        ui.set_error_title("Not on this device".into());
+        ui.set_error_message(
+            "This track is in your Device Music Library, but its audio file is not downloaded on this device. Apple does not allow other apps to download music for you.\n\nTo play it in Trash Amp, open the Music app and download the album or song (for iTunes Store purchases or synced cloud music), or sync DRM-free music onto this device from a computer."
+                .into(),
+        );
+    }
+    true
+}
+
 fn start(ui: &PlayerWindow, state: &mut State, index: usize) {
     let Some(selected) = state.selected else {
         return;
@@ -749,8 +786,7 @@ fn start(ui: &PlayerWindow, state: &mut State, index: usize) {
         ui.set_status("Choose a source disc before playing this album".into());
         return;
     }
-    if let Some(reason) = tracks[index].playback_block() {
-        ui.set_status(reason.into());
+    if show_blocked_track(ui, &tracks[index]) {
         return;
     }
     state.playback.play_album(tracks, index);
@@ -877,8 +913,10 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
                 music_access_settings_url,
                 Box::new(move |result| {
                     if let Err(error) = result {
-                        let _ = weak
-                            .upgrade_in_event_loop(move |ui| ui.set_error_message(error.into()));
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            ui.set_error_title("Unable to open settings".into());
+                            ui.set_error_message(error.into());
+                        });
                     }
                 }),
             );
@@ -1009,11 +1047,19 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
         });
     }
     {
+        let weak = ui.as_weak();
         let state = state.clone();
         ui.on_play_album(move || {
             let s = state.borrow();
             if let Some(index) = s.selected {
-                s.playback.play_album_start(displayed_tracks(&s, index));
+                let tracks = displayed_tracks(&s, index);
+                if tracks.iter().all(|t| t.playback_block().is_some()) {
+                    if let (Some(ui), Some(first)) = (weak.upgrade(), tracks.first()) {
+                        show_blocked_track(&ui, first);
+                    }
+                    return;
+                }
+                s.playback.play_album_start(tracks);
             }
         });
     }
@@ -1111,6 +1157,7 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
         });
     }
     let file_load = files::Controller::new(&ui, state.clone(), file_drop);
+    let bookmarks = Rc::new(RefCell::new(bookmark::Tracker::new(&args)));
     let mut last_notice = 0;
     let mut last_catalog_notice = 0;
     const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -1118,6 +1165,7 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
     let timer = Rc::new(slint::Timer::default());
     {
         let state = state.clone();
+        let bookmarks = bookmarks.clone();
         let weak = ui.as_weak();
         let timer_ref = Rc::downgrade(&timer);
         let mut last_layout: Option<(f32, f32, f32)> = None;
@@ -1143,6 +1191,7 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
                 browse::poll(&ui, &mut s);
                 render_catalog(&ui, &mut s, &mut last_catalog_notice);
                 render_playback(&ui, &s, &mut last_notice);
+                bookmarks.borrow_mut().poll(&ui, &mut s);
                 if artwork_changed
                     && let Some(album) = s.selected.and_then(|index| s.library.albums.get(index))
                 {
@@ -1190,6 +1239,11 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
         catalog.enrich_current();
     }
     cli::apply_launch_args(&ui, &state, &args, &*scan)?;
+    bookmarks.borrow_mut().restore_initial(
+        &ui,
+        &mut state.borrow_mut(),
+        catalog.snapshot().session_bookmark,
+    );
     // Create the native session after the window handle exists. The session
     // calls the service directly and publishes via its host dispatcher.
     ui.show()?;
@@ -1202,6 +1256,7 @@ pub fn run(config: AppConfig) -> anyhow::Result<()> {
         }
     };
     ui.run()?;
+    bookmarks.borrow_mut().flush(&ui, &state.borrow());
     Ok(())
 }
 

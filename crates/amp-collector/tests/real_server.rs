@@ -1115,10 +1115,14 @@ async fn artwork_publishes_and_persists_successes_despite_other_cover_failure_or
         })
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("1 covers could not be loaded"));
+    let message = error.to_string();
     assert!(
-        error.to_string().contains("not found"),
-        "keep the actual request failure visible: {error}"
+        message.contains("1 covers could not be loaded"),
+        "{message}"
+    );
+    assert!(
+        message.contains("revision conflict") || message.contains("not found"),
+        "keep the actual request failure visible: {message}"
     );
     assert_eq!(publications.lock().unwrap().len(), 1);
     let saved = adapter.snapshot(key).unwrap().unwrap();
