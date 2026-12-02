@@ -10,7 +10,7 @@ amp-audio.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-collector-client = { git = "https://github.com/AberrantWolf/junk-collector", rev = "73d24f8556a37cb641d8189e950db8d6ec496d19" }
+collector-client = { git = "https://github.com/AberrantWolf/junk-collector", rev = "10c88e8c7f80f3a37ecf896178302e67207ecbdd" }
 reqwest = { version = "0.12", default-features = false }
 bytes = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
@@ -22,12 +22,12 @@ hex = "0.4"
 fs2 = "0.4"
 [dev-dependencies]
 tempfile = "3"
-collector-server = { git = "https://github.com/AberrantWolf/junk-collector", rev = "73d24f8556a37cb641d8189e950db8d6ec496d19" }
-collector-store = { git = "https://github.com/AberrantWolf/junk-collector", rev = "73d24f8556a37cb641d8189e950db8d6ec496d19" }
-collector-app = { git = "https://github.com/AberrantWolf/junk-collector", rev = "73d24f8556a37cb641d8189e950db8d6ec496d19" }
-collector-media = { git = "https://github.com/AberrantWolf/junk-collector", rev = "73d24f8556a37cb641d8189e950db8d6ec496d19" }
-collector-modules = { git = "https://github.com/AberrantWolf/junk-collector", rev = "73d24f8556a37cb641d8189e950db8d6ec496d19" }
-collector-providers = { git = "https://github.com/AberrantWolf/junk-collector", rev = "73d24f8556a37cb641d8189e950db8d6ec496d19" }
+collector-server = { git = "https://github.com/AberrantWolf/junk-collector", rev = "10c88e8c7f80f3a37ecf896178302e67207ecbdd" }
+collector-store = { git = "https://github.com/AberrantWolf/junk-collector", rev = "10c88e8c7f80f3a37ecf896178302e67207ecbdd" }
+collector-app = { git = "https://github.com/AberrantWolf/junk-collector", rev = "10c88e8c7f80f3a37ecf896178302e67207ecbdd" }
+collector-media = { git = "https://github.com/AberrantWolf/junk-collector", rev = "10c88e8c7f80f3a37ecf896178302e67207ecbdd" }
+collector-modules = { git = "https://github.com/AberrantWolf/junk-collector", rev = "10c88e8c7f80f3a37ecf896178302e67207ecbdd" }
+collector-providers = { git = "https://github.com/AberrantWolf/junk-collector", rev = "10c88e8c7f80f3a37ecf896178302e67207ecbdd" }
 rcgen = "0.13"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 chrono = "0.4"

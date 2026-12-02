@@ -66,7 +66,8 @@ pub fn apply_list_change(row: &mut api::CollectionListView, change: &api::Collec
         }
         api::CollectionListChange::Rename { .. }
         | api::CollectionListChange::Delete
-        | api::CollectionListChange::Append { .. } => {}
+        | api::CollectionListChange::Append { .. }
+        | api::CollectionListChange::AppendEntries { .. } => {}
     }
 }
 

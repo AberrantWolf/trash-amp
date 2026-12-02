@@ -62,6 +62,9 @@ export component PlayerWindow inherits Window {
     callback music-access-settings();
     in property <bool> collector-online;
     in property <bool> collector-busy;
+    in property <bool> collector-signing-in;
+    in property <bool> collector-auth-required;
+    in property <string> collector-auth-message;
     in property <bool> removing-connection;
     in property <[string]> collections;
     in-out property <int> collection-index;
@@ -115,7 +118,7 @@ export component PlayerWindow inherits Window {
     in-out property <int> album-source-index;
     in property <bool> album-ambiguous;
     callback album-source-selected(int);
-    callback connect-server(); callback cancel-connect(); callback refresh-server(); callback remove-server();
+    callback connect-server(); callback reconnect-server(); callback cancel-connect(); callback refresh-server(); callback remove-server();
     callback list-command(ListAction, int, string); callback play-list(bool); callback play-list-from(int); callback download-action(DownloadAction); callback save-budget();
     title: "Trash Amp";
     in property <string> application-version;
@@ -314,6 +317,9 @@ export component PlayerWindow inherits Window {
             library-browsable: root.library-browsable;
             collector-active: root.collector-active;
             collector-busy: root.collector-busy;
+            collector-signing-in: root.collector-signing-in;
+            collector-auth-required: root.collector-auth-required;
+            collector-auth-message: root.collector-auth-message;
             device-library-active: root.device-library-active;
             can-open-folder: root.can-open-folder;
             scanning: root.scanning;
@@ -331,6 +337,8 @@ export component PlayerWindow inherits Window {
             open-folder => { root.open-folder(); }
             refresh-folder => { root.refresh-folder(); }
             refresh-server => { root.refresh-server(); }
+            reconnect-server => { root.reconnect-server(); }
+            cancel-connect => { root.cancel-connect(); }
             music-access-settings => { root.music-access-settings(); }
             browse-library => { root.home = false; keyboard.focus(); }
             open-settings => { root.settings = true; keyboard.focus(); }

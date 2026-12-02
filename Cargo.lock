@@ -1472,8 +1472,8 @@ dependencies = [
 
 [[package]]
 name = "collector-api-types"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "chrono",
  "collector-core",
@@ -1483,18 +1483,18 @@ dependencies = [
 
 [[package]]
 name = "collector-app"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "chrono",
  "collector-api-types",
  "collector-core",
  "collector-modules",
  "hex",
- "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "junk-libs-music 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
+ "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-music 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "junk-libs-pcm",
  "serde",
  "serde_json",
@@ -1507,8 +1507,8 @@ dependencies = [
 
 [[package]]
 name = "collector-client"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "chrono",
  "collector-api-types",
@@ -1518,8 +1518,6 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
  "tokio",
  "url",
  "utoipa",
@@ -1527,8 +1525,8 @@ dependencies = [
 
 [[package]]
 name = "collector-core"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "chrono",
  "hex",
@@ -1537,14 +1535,15 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.20",
+ "unicode-normalization",
  "utoipa",
  "uuid",
 ]
 
 [[package]]
 name = "collector-media"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "anyhow",
  "axum",
@@ -1566,17 +1565,17 @@ dependencies = [
 
 [[package]]
 name = "collector-modules"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "collector-core",
  "junk-libs-accuraterip",
- "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
+ "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "junk-libs-disc-id",
  "junk-libs-game-formats",
- "junk-libs-music 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
+ "junk-libs-music 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "junk-libs-pcm",
  "serde",
  "serde_json",
@@ -1586,8 +1585,8 @@ dependencies = [
 
 [[package]]
 name = "collector-providers"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "collector-app",
  "collector-core",
@@ -1595,11 +1594,9 @@ dependencies = [
  "hex",
  "httpdate",
  "junk-libs-accuraterip",
- "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
+ "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "junk-libs-dat",
- "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "junk-libs-music 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
+ "junk-libs-music 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "junk-libs-pcm",
  "libc",
  "reqwest",
@@ -1613,8 +1610,8 @@ dependencies = [
 
 [[package]]
 name = "collector-server"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "anyhow",
  "axum",
@@ -1656,8 +1653,8 @@ dependencies = [
 
 [[package]]
 name = "collector-store"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "argon2",
  "chrono",
@@ -1666,7 +1663,7 @@ dependencies = [
  "fs2",
  "hex",
  "image",
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
+ "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "rand 0.8.8",
  "rusqlite",
  "serde",
@@ -3939,25 +3936,10 @@ dependencies = [
 [[package]]
 name = "junk-libs-accuraterip"
 version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560#317517c430744e4f1196e30850b37b3f13c10560"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
 dependencies = [
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "junk-libs-audio"
-version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f#da0145bc430bbb8d4f101e23ee7376f7e76fe64f"
-dependencies = [
- "claxon",
- "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
- "rubato",
- "serde",
- "symphonia",
- "symphonia-bundle-mp3 0.5.5 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
- "symphonia-metadata",
+ "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "thiserror 2.0.20",
 ]
 
@@ -3977,26 +3959,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "junk-libs-core"
+name = "junk-libs-audio"
 version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560#317517c430744e4f1196e30850b37b3f13c10560"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
 dependencies = [
- "crc32fast",
- "md5",
+ "claxon",
+ "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "rubato",
  "serde",
- "sha1",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "junk-libs-core"
-version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f#da0145bc430bbb8d4f101e23ee7376f7e76fe64f"
-dependencies = [
- "crc32fast",
- "md5",
- "serde",
- "sha1",
+ "symphonia",
+ "symphonia-bundle-mp3 0.5.5 (git+https://github.com/AberrantWolf/junk-libs)",
+ "symphonia-metadata",
  "thiserror 2.0.20",
 ]
 
@@ -4013,42 +3986,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "junk-libs-core"
+version = "0.1.0"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
+dependencies = [
+ "crc32fast",
+ "md5",
+ "serde",
+ "sha1",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "junk-libs-dat"
 version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560#317517c430744e4f1196e30850b37b3f13c10560"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
 dependencies = [
  "log",
  "quick-xml",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "junk-libs-disc"
-version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560#317517c430744e4f1196e30850b37b3f13c10560"
-dependencies = [
- "chd",
- "crc32fast",
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "log",
- "md5",
- "serde",
- "sha1",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "junk-libs-disc"
-version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f#da0145bc430bbb8d4f101e23ee7376f7e76fe64f"
-dependencies = [
- "chd",
- "crc32fast",
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
- "log",
- "md5",
- "serde",
- "sha1",
  "thiserror 2.0.20",
 ]
 
@@ -4068,9 +4023,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "junk-libs-disc"
+version = "0.1.0"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
+dependencies = [
+ "chd",
+ "crc32fast",
+ "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "log",
+ "md5",
+ "serde",
+ "sha1",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "junk-libs-disc-id"
 version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560#317517c430744e4f1196e30850b37b3f13c10560"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4081,28 +4051,14 @@ dependencies = [
 [[package]]
 name = "junk-libs-game-formats"
 version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560#317517c430744e4f1196e30850b37b3f13c10560"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
 dependencies = [
  "crc32fast",
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
+ "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "md5",
  "sha1",
  "sha2 0.10.9",
-]
-
-[[package]]
-name = "junk-libs-music"
-version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f#da0145bc430bbb8d4f101e23ee7376f7e76fe64f"
-dependencies = [
- "chromaprint-next",
- "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
- "musicbrainz_rs",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "url",
 ]
 
 [[package]]
@@ -4120,17 +4076,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "junk-libs-music"
+version = "0.1.0"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
+dependencies = [
+ "chromaprint-next",
+ "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "musicbrainz_rs",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "url",
+]
+
+[[package]]
 name = "junk-libs-pcm"
-version = "0.1.0-beta.32"
-source = "git+https://github.com/AberrantWolf/junk-collector?rev=73d24f8556a37cb641d8189e950db8d6ec496d19#73d24f8556a37cb641d8189e950db8d6ec496d19"
+version = "0.1.0-beta.44"
+source = "git+https://github.com/AberrantWolf/junk-collector?rev=10c88e8c7f80f3a37ecf896178302e67207ecbdd#10c88e8c7f80f3a37ecf896178302e67207ecbdd"
 dependencies = [
  "chromaprint-next",
  "claxon",
  "encoding_rs",
- "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
- "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=317517c430744e4f1196e30850b37b3f13c10560)",
- "junk-libs-music 0.1.0 (git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f)",
+ "junk-libs-audio 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-core 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-disc 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
+ "junk-libs-music 0.1.0 (git+https://github.com/AberrantWolf/junk-libs)",
  "sha2 0.10.9",
  "symphonia-core",
  "symphonia-metadata",
@@ -7307,7 +7277,7 @@ dependencies = [
 [[package]]
 name = "symphonia-bundle-mp3"
 version = "0.5.5"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=da0145bc430bbb8d4f101e23ee7376f7e76fe64f#da0145bc430bbb8d4f101e23ee7376f7e76fe64f"
+source = "git+https://github.com/AberrantWolf/junk-libs?rev=f0faaa73205ad7c71923142e13398a6c5236a412#f0faaa73205ad7c71923142e13398a6c5236a412"
 dependencies = [
  "lazy_static",
  "log",
@@ -7318,7 +7288,7 @@ dependencies = [
 [[package]]
 name = "symphonia-bundle-mp3"
 version = "0.5.5"
-source = "git+https://github.com/AberrantWolf/junk-libs?rev=f0faaa73205ad7c71923142e13398a6c5236a412#f0faaa73205ad7c71923142e13398a6c5236a412"
+source = "git+https://github.com/AberrantWolf/junk-libs#1f9b607b14729227a5133357d840799d68c0c6e3"
 dependencies = [
  "lazy_static",
  "log",

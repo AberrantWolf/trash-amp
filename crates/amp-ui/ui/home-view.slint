@@ -2,7 +2,7 @@ import { Button, ComboBox, ScrollView } from "std-widgets.slint";
 import { IconButton } from "icon-button.slint";
 import { Theme } from "theme.slint";
 
-enum HomeAction { browse, open-folder, refresh-folder, refresh-device, refresh-server, add-server }
+enum HomeAction { browse, open-folder, refresh-folder, refresh-device, refresh-server, reconnect-server, add-server }
 
 export component HomeView inherits Rectangle {
     in property <bool> wide: true;
@@ -11,6 +11,9 @@ export component HomeView inherits Rectangle {
     in property <bool> library-browsable;
     in property <bool> collector-active;
     in property <bool> collector-busy;
+    in property <bool> collector-signing-in;
+    in property <bool> collector-auth-required;
+    in property <string> collector-auth-message;
     in property <bool> device-library-active;
     in property <bool> can-open-folder: true;
     in property <bool> scanning;
@@ -29,6 +32,8 @@ export component HomeView inherits Rectangle {
     callback open-folder();
     callback refresh-folder();
     callback refresh-server();
+    callback reconnect-server();
+    callback cancel-connect();
     callback music-access-settings();
     callback browse-library();
     callback open-settings();
@@ -36,7 +41,7 @@ export component HomeView inherits Rectangle {
     callback open-lists();
 
     private property <HomeAction> home-action: root.library-browsable ? HomeAction.browse
-        : root.collector-active ? HomeAction.refresh-server
+        : root.collector-active ? (root.collector-auth-required ? HomeAction.reconnect-server : HomeAction.refresh-server)
         : root.device-library-active ? HomeAction.refresh-device
         : root.can-open-folder ? (root.folder-index >= 0 ? HomeAction.refresh-folder : HomeAction.open-folder)
         : HomeAction.add-server;
@@ -82,9 +87,37 @@ export component HomeView inherits Rectangle {
                     spacing: 6px;
                     ComboBox { model: root.collections; current-index <=> root.collection-index; accessible-label: "Music collection"; horizontal-stretch: 1;
                         selected(i) => { root.collection-changed(self.current-index); } }
-                    if root.library-browsable: IconButton { label: "Refresh"; icon: @image-url("icons/refresh.svg"); enabled: !root.collector-busy; clicked => { root.refresh-server(); } }
+                    if root.library-browsable && !root.collector-auth-required: IconButton { label: "Refresh"; icon: @image-url("icons/refresh.svg"); enabled: !root.collector-busy; clicked => { root.refresh-server(); } }
                 }
                 Text { text: root.connection-status; color: Theme.muted; wrap: word-wrap; }
+                if root.collector-auth-message != "": Rectangle {
+                    background: Theme.surface;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.collector-auth-required ? Theme.accent : Theme.border;
+                    accessible-role: groupbox;
+                    accessible-label: root.collector-auth-required ? "Server sign-in required" : "Server sign-in notice";
+                    VerticalLayout {
+                        padding: 12px; spacing: 8px;
+                        Text { text: root.collector-auth-message; color: Theme.text; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: root.collector-signing-in ? "Signing in…" : "Sign in again";
+                                accessible-label: "Sign in again";
+                                min-height: 44px;
+                                enabled: !root.collector-busy;
+                                clicked => { root.reconnect-server(); }
+                            }
+                            if root.collector-signing-in: Button {
+                                text: "Cancel";
+                                accessible-label: "Cancel sign-in";
+                                min-height: 44px;
+                                clicked => { root.cancel-connect(); }
+                            }
+                        }
+                    }
+                }
             }
             if !root.collector-active && !root.device-library-active && root.folder-libraries.length > 0: VerticalLayout {
                 spacing: 6px;
@@ -107,17 +140,19 @@ export component HomeView inherits Rectangle {
                     text: root.home-action == HomeAction.browse ? "Browse library"
                         : root.home-action == HomeAction.open-folder ? "Open folder"
                         : root.home-action == HomeAction.refresh-server ? "Refresh library"
+                        : root.home-action == HomeAction.reconnect-server ? (root.collector-signing-in ? "Signing in…" : "Sign in again")
                         : root.home-action == HomeAction.refresh-device ? "Refresh music library"
                         : root.home-action == HomeAction.refresh-folder ? "Refresh folder"
                         : "Add a server";
                     label: self.text;
-                    enabled: root.home-action == HomeAction.refresh-server ? !root.collector-busy
+                    enabled: (root.home-action == HomeAction.refresh-server || root.home-action == HomeAction.reconnect-server) ? !root.collector-busy
                         : (root.home-action == HomeAction.refresh-folder || root.home-action == HomeAction.refresh-device) ? !root.scanning
                         : true;
                     clicked => {
                         if root.home-action == HomeAction.browse { root.browse-library(); }
                         else if root.home-action == HomeAction.open-folder { root.open-folder(); }
                         else if root.home-action == HomeAction.refresh-server { root.refresh-server(); }
+                        else if root.home-action == HomeAction.reconnect-server { root.reconnect-server(); }
                         else if root.home-action == HomeAction.add-server { root.open-server-settings(); }
                         else { root.refresh-folder(); }
                     }

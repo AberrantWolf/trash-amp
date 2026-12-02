@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-export enum ConnectionKind { disconnected, checking, public, lan, direct, unavailable }
+export enum ConnectionKind { disconnected, auth-required, checking, public, lan, direct, unavailable }
 
 export component ConnectionIndicator inherits FocusScope {
     in property <ConnectionKind> kind;
@@ -7,6 +7,7 @@ export component ConnectionIndicator inherits FocusScope {
     in property <float> text-scale: 1;
     in property <length> available-width: 300px;
     out property <string> description: kind == ConnectionKind.disconnected ? "Not connected to a server."
+        : kind == ConnectionKind.auth-required ? "Sign-in expired or revoked\nSign in again from Home or Settings to reconnect. Downloaded audio can still play."
         : kind == ConnectionKind.public ? "Connected · Public streaming\nStreaming uses the public server connection."
         : kind == ConnectionKind.lan ? "Connected · LAN streaming\nA trusted private network route is available for streaming."
         : kind == ConnectionKind.direct ? "Connected · Direct internet streaming\nStreaming uses the server’s direct HTTPS media endpoint."
@@ -34,7 +35,7 @@ export component ConnectionIndicator inherits FocusScope {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: 16px * root.text-scale; height: self.width;
-            source: root.kind == ConnectionKind.disconnected ? @image-url("icons/connection-offline.svg")
+            source: (root.kind == ConnectionKind.disconnected || root.kind == ConnectionKind.auth-required) ? @image-url("icons/connection-offline.svg")
                 : root.kind == ConnectionKind.public ? @image-url("icons/connection-public.svg")
                 : root.kind == ConnectionKind.lan ? @image-url("icons/connection-lan.svg")
                 : root.kind == ConnectionKind.direct ? @image-url("icons/connection-direct.svg")
