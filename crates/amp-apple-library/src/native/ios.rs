@@ -132,13 +132,11 @@ pub fn artwork(
         .map(|a| a.id.item.as_str())
         .collect();
     let mut artwork = cached_artwork(root, &album_ids);
-    if !artwork.is_empty() {
+    if !artwork.is_empty() && artwork != data.artwork {
         publish(artwork.clone());
     }
-    if artwork.len() == album_ids.len() {
-        return Ok(artwork);
-    }
     let items = objc2::rc::autoreleasepool(|_| unsafe { query(None) })?;
+    let mut resolved = std::collections::BTreeSet::<String>::new();
     let mut batcher = ArtworkBatcher::new(publish);
     for item in items.to_vec() {
         if cancelled() || !authorized() {
@@ -152,7 +150,7 @@ pub fn artwork(
             } else {
                 raw_album_id
             };
-            if !album_ids.contains(album_id.as_str()) || artwork.contains_key(&album_id) {
+            if !album_ids.contains(album_id.as_str()) || resolved.contains(&album_id) {
                 return;
             }
             let art: Option<Retained<AnyObject>> = msg_send![&*item, artwork];
@@ -164,11 +162,26 @@ pub fn artwork(
             if let Some(bytes) = bytes.as_ref()
                 && let Ok(path) = save_artwork(root, &album_id, bytes)
             {
+                let changed = artwork.get(&album_id).map(String::as_str) != Some(path.as_str());
+                resolved.insert(album_id.clone());
                 artwork.insert(album_id, path);
-                batcher.note_added(&artwork);
+                if changed {
+                    batcher.note_added(&artwork);
+                }
             }
         });
     }
-    batcher.flush(&artwork);
+    if !cancelled() && authorized() {
+        let directory = root.join("artwork");
+        let removed: Vec<String> = artwork
+            .keys()
+            .filter(|id| !resolved.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in removed {
+            artwork.remove(&id);
+            remove_stale_artwork(&directory, &encode_album_id(&id), None);
+        }
+    }
     Ok(artwork)
 }

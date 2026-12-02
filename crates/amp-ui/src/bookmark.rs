@@ -20,6 +20,7 @@ pub(super) struct Tracker {
     enabled: bool,
     pending_view: Option<ViewBookmark>,
     initial_view: Option<ViewBookmark>,
+    awaiting_playback_restore: bool,
     last_playback: Option<PlaybackFingerprint>,
     last_view: Option<ViewBookmark>,
     last_saved_at: Instant,
@@ -31,13 +32,22 @@ impl Tracker {
         let override_launch = args.iter().any(|arg| {
             matches!(
                 arg.as_str(),
-                "--demo" | "--library" | "--settings" | "--search" | "--select-first"
+                "--demo"
+                    | "--library"
+                    | "--settings"
+                    | "--search"
+                    | "--select-first"
+                    | "--server"
+                    | "--artist"
+                    | "--browse-artists"
+                    | "--snapshot"
             )
         });
         Self {
             enabled: !override_launch,
             pending_view: None,
             initial_view: None,
+            awaiting_playback_restore: false,
             last_playback: None,
             last_view: None,
             last_saved_at: Instant::now(),
@@ -63,6 +73,18 @@ impl Tracker {
             && !playback.tracks.is_empty()
             && !playback.tracks.iter().any(|t| t.id.library == "demo")
         {
+            let index = playback.index.min(playback.tracks.len().saturating_sub(1));
+            let explicit_start = playback.explicit_start.unwrap_or(playback.tracks.len());
+            self.last_playback = Some(PlaybackFingerprint {
+                current: playback.tracks.get(index).map(|t| t.id.clone()),
+                track_index: index,
+                sequence_len: playback.tracks.len(),
+                explicit_start,
+                playing: false,
+                seconds_bucket: playback.seconds.max(0.0) as u64 / 5,
+            });
+            self.last_playback_seconds = playback.seconds.max(0.0);
+            self.awaiting_playback_restore = true;
             s.playback.restore_bookmark(playback);
         }
         if let Some(view) = bookmark.view {
@@ -91,6 +113,9 @@ impl Tracker {
                 browse::restore_view(ui, s, &pending);
                 self.last_view = Some(browse::export_view(ui, s));
                 return;
+            } else {
+                // Never overwrite the saved bookmark with the placeholder loading view.
+                return;
             }
         }
 
@@ -99,6 +124,15 @@ impl Tracker {
         }
 
         let snap = s.playback.snapshot();
+        if self.awaiting_playback_restore {
+            if !snap.sequence.is_empty() {
+                self.awaiting_playback_restore = false;
+            } else {
+                // Wait for PlaybackService to publish the staged bookmark before saving,
+                // so tick 1 cannot clobber persisted playback with None.
+                return;
+            }
+        }
         let view = browse::export_view(ui, s);
         let fp = fingerprint(&snap);
 
@@ -274,7 +308,7 @@ mod tests {
                 show_library: false,
                 show_queue: false,
                 query: String::new(),
-                detail: None,
+                detail: Some(ViewTarget::Album(album_id.clone())),
                 trail: vec![ViewTrailEntry {
                     query: "Test".into(),
                     section: None,
@@ -288,10 +322,12 @@ mod tests {
 
         let mut tracker = Tracker::new(&[]);
         tracker.restore_initial(&ui, &mut state, Some(saved));
-        // View restore waits while the catalog is still empty.
+        // View restore waits while the catalog is still empty, and polling before
+        // library population must not overwrite the saved bookmark.
+        tracker.poll(&ui, &mut state);
         assert!(ui.get_home());
 
-        // Once the library populates, poll applies the deferred view and back trail.
+        // Once the library populates, poll applies the deferred view, selected track, and back trail.
         state.library = Arc::new(library);
         browse::rebuild(&ui, &mut state, true);
         tracker.poll(&ui, &mut state);
@@ -317,5 +353,23 @@ mod tests {
         assert_eq!(view.trail.len(), 1);
         assert_eq!(view.trail[0].query, "Test");
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn cli_override_flags_disable_bookmark_restore_and_save() {
+        for flag in [
+            "--demo",
+            "--library",
+            "--settings",
+            "--search",
+            "--select-first",
+            "--server",
+            "--artist",
+            "--browse-artists",
+            "--snapshot",
+        ] {
+            let tracker = Tracker::new(&["trash-amp".into(), flag.into()]);
+            assert!(!tracker.enabled, "flag {flag} must disable bookmarking");
+        }
     }
 }

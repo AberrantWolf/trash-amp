@@ -474,6 +474,7 @@ fn render_catalog(ui: &PlayerWindow, state: &mut State, last_notice: &mut u64) {
                 })
         });
         let had_selection = selected_id.is_some();
+        let library_changed = !Arc::ptr_eq(&state.library, &snapshot.library);
         let artwork_changed = state.artwork != snapshot.artwork;
         state.library = snapshot.library.clone();
         let album_keys = state
@@ -496,14 +497,14 @@ fn render_catalog(ui: &PlayerWindow, state: &mut State, last_notice: &mut u64) {
         folder_choices(ui, state);
         if replacement || (had_selection && state.selected.is_none()) {
             albums(ui, state);
-        } else if (changed_selected || artwork_changed)
-            && let Some(index) = state.selected
-        {
+        } else if changed_selected && let Some(index) = state.selected {
             let showing_library = ui.get_show_library();
             let showing_queue = ui.get_show_queue();
+            let showing_artist = ui.get_artist_view();
             select(ui, state, index);
             ui.set_show_library(showing_library);
             ui.set_show_queue(showing_queue);
+            ui.set_artist_view(showing_artist);
             let track = selected_track_id
                 .and_then(|id| {
                     displayed_tracks(state, index)
@@ -512,9 +513,27 @@ fn render_catalog(ui: &PlayerWindow, state: &mut State, last_notice: &mut u64) {
                 })
                 .map_or(-1, |i| i as i32);
             ui.set_selected_track(track);
+        } else if artwork_changed
+            && let Some(album) = state
+                .selected
+                .and_then(|index| state.library.albums.get(index))
+            && !ui.get_artist_view()
+            && !(ui.get_show_queue() && ui.get_adhoc_queue())
+        {
+            ui.set_album_art(
+                state
+                    .artwork
+                    .get(&album.id.item)
+                    .and_then(|path| artwork::load(std::path::Path::new(path)))
+                    .unwrap_or_default(),
+            );
         }
-        browse::set_search_scope(ui, state, None);
-        browse::request_rebuild(ui, state, replacement);
+        if library_changed || replacement {
+            browse::set_search_scope(ui, state, None);
+            browse::request_rebuild(ui, state, replacement);
+        } else if artwork_changed {
+            browse::refresh_artwork(ui, state);
+        }
     }
     state.catalog_revision = snapshot.library_revision;
     state.catalog_replacement = snapshot.replacement_revision;

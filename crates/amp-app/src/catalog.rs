@@ -146,6 +146,18 @@ impl Catalog {
     pub fn save_session_bookmark(&self, bookmark: amp_core::SessionBookmark) {
         self.send(Command::SessionBookmark(bookmark));
     }
+    /// Update only the playback portion of the persisted session bookmark,
+    /// preserving any saved view trail. Safe to call from background threads.
+    pub fn save_playback_bookmark(&self, playback: Option<amp_core::PlaybackBookmark>) {
+        self.send(Command::PlaybackBookmark(playback, None));
+    }
+    /// Synchronously flush the playback portion of the session bookmark to SQLite
+    /// (bounded wait so OS lifecycle callbacks like iOS backgrounding never stall).
+    pub fn flush_playback_bookmark_sync(&self, playback: Option<amp_core::PlaybackBookmark>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Command::PlaybackBookmark(playback, Some(tx)));
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+    }
     /// Run only on accepted local selection, never on the rendering thread.
     /// Serialize provider settings/receipt persistence alongside catalog commits.
     pub fn persist(&self, operation: Box<dyn FnOnce() -> Result<()> + Send>) {
@@ -450,6 +462,10 @@ enum Command {
     ),
     Preferences(Preferences),
     SessionBookmark(amp_core::SessionBookmark),
+    PlaybackBookmark(
+        Option<amp_core::PlaybackBookmark>,
+        Option<mpsc::SyncSender<()>>,
+    ),
     LocalCommit(SelectionCommit),
     Persist(Box<dyn FnOnce() -> Result<()> + Send>),
     External(
@@ -972,6 +988,9 @@ impl Worker {
                     && self.state.source == Source::External(request.id.clone())
                     && self.source_provider(&request.id)?.cache_allowed() =>
             {
+                if *self.state.artwork == artwork {
+                    return Ok(());
+                }
                 self.store
                     .save_provider_snapshot(&request.id, &self.state.library, &artwork)?;
                 self.state.artwork = Arc::new(artwork);
@@ -1505,6 +1524,17 @@ impl Worker {
                 let saved = self.store.save_session_bookmark(&bookmark).is_ok();
                 if saved {
                     self.state.session_bookmark = Some(bookmark);
+                }
+            }
+            Command::PlaybackBookmark(playback, ack) => {
+                let mut bookmark = self.state.session_bookmark.clone().unwrap_or_default();
+                bookmark.playback = playback;
+                let saved = self.store.save_session_bookmark(&bookmark).is_ok();
+                if saved {
+                    self.state.session_bookmark = Some(bookmark);
+                }
+                if let Some(tx) = ack {
+                    let _ = tx.send(());
                 }
             }
             Command::Persist(operation) => {

@@ -77,6 +77,7 @@ pub struct NowPlaying {
 }
 
 pub type NowPlayingObserver = Arc<dyn Fn(NowPlaying) + Send + Sync>;
+pub type BookmarkObserver = Arc<dyn Fn(Option<amp_core::PlaybackBookmark>) + Send + Sync>;
 pub type PreparePlayback = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 /// Replaceable engine boundary. Platform-managed playback can implement its own
@@ -180,6 +181,7 @@ enum Command {
     CatalogMetadata(Arc<Library>, Arc<BTreeMap<String, String>>),
     Transport(Transport, Option<Box<dyn Send>>),
     Observer(Option<NowPlayingObserver>),
+    BookmarkObserver(Option<BookmarkObserver>),
     Shutdown,
     #[cfg(test)]
     Barrier(mpsc::Sender<()>),
@@ -196,6 +198,24 @@ pub struct Playback {
 impl Playback {
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.read().unwrap().clone()
+    }
+    /// Build a restorable playback bookmark from the latest snapshot, skipping
+    /// empty queues and ephemeral demo libraries.
+    pub fn current_bookmark(&self) -> Option<amp_core::PlaybackBookmark> {
+        let snap = self.snapshot();
+        if snap.sequence.is_empty() || snap.sequence.iter().any(|t| t.id.library == "demo") {
+            return None;
+        }
+        Some(amp_core::PlaybackBookmark {
+            tracks: snap.sequence.to_vec(),
+            index: snap.track_index,
+            seconds: if snap.seconds.is_finite() {
+                snap.seconds.max(0.0)
+            } else {
+                0.0
+            },
+            explicit_start: Some(snap.explicit_start),
+        })
     }
     /// Update output effects on the active engine and retain them for future engines.
     pub fn set_processing(&self, settings: AudioProcessingSettings) {
@@ -219,6 +239,11 @@ impl Playback {
     /// Ignored if playback has already started.
     pub fn restore_bookmark(&self, bookmark: amp_core::PlaybackBookmark) {
         self.send(Command::RestoreBookmark(bookmark));
+    }
+    /// Receive playback bookmark checkpoints directly from the playback worker
+    /// (including while the UI event loop is suspended/occluded in the background).
+    pub fn set_bookmark_observer(&self, observer: Option<BookmarkObserver>) {
+        self.send(Command::BookmarkObserver(observer));
     }
     pub fn play_album(&self, tracks: Vec<Track>, start: usize) {
         self.send(Command::Album(tracks, start));
@@ -389,6 +414,10 @@ struct Worker {
     published: Arc<RwLock<Snapshot>>,
     notice: Option<Notice>,
     observer: Option<NowPlayingObserver>,
+    bookmark_observer: Option<BookmarkObserver>,
+    last_bookmark_state: Option<(Option<amp_core::ItemId>, usize, usize, usize, bool)>,
+    last_bookmark_seconds: f64,
+    last_bookmark_at: std::time::Instant,
     last_media: Option<MediaIdentity>,
     albums: BTreeMap<TrackKey, Arc<NowPlayingAlbum>>,
     up_next: Arc<[Track]>,
@@ -438,6 +467,10 @@ impl Worker {
             published,
             notice: None,
             observer: None,
+            bookmark_observer: None,
+            last_bookmark_state: None,
+            last_bookmark_seconds: 0.0,
+            last_bookmark_at: std::time::Instant::now(),
             last_media: None,
             albums: BTreeMap::new(),
             up_next: Arc::from([]),
@@ -727,6 +760,10 @@ impl Worker {
                 self.last_media = None;
                 Ok(())
             }
+            Command::BookmarkObserver(observer) => {
+                self.bookmark_observer = observer;
+                Ok(())
+            }
             Command::Shutdown => unreachable!(),
             #[cfg(test)]
             Command::Barrier(reply) => {
@@ -782,6 +819,13 @@ impl Worker {
                 .get(self.clock.track)
                 .is_some_and(|t| t.id.provider == provider);
             if current_revoked {
+                let remaining: Vec<Track> = self
+                    .queue
+                    .remaining(self.clock.track)
+                    .into_iter()
+                    .filter(|t| t.id.provider != provider)
+                    .collect();
+                self.queue.pending = remaining;
                 self.queue.sequence.clear();
                 self.queue.explicit_start = 0;
                 self.clock.track = 0;
@@ -879,7 +923,7 @@ impl Worker {
         }
         if self.engine.is_none() {
             let mut tracks = vec![track];
-            tracks.extend(self.queue.pending.iter().cloned());
+            tracks.extend(self.queue.remaining(self.clock.track));
             return self.replace(tracks, 0, 1);
         }
         (self.prepare)()?;
@@ -967,16 +1011,22 @@ impl Worker {
         if tracks.is_empty() {
             return;
         }
-        let start = start.unwrap_or(0).min(tracks.len() - 1);
-        let duration = tracks[start].duration_seconds.max(0.0);
-        let seconds = if bookmark.seconds.is_finite() {
-            if duration > 0.0 {
-                bookmark.seconds.clamp(0.0, duration)
-            } else {
-                bookmark.seconds.max(0.0)
+        let (start, seconds) = match start {
+            Some(index) => {
+                let index = index.min(tracks.len() - 1);
+                let duration = tracks[index].duration_seconds.max(0.0);
+                let secs = if bookmark.seconds.is_finite() {
+                    if duration > 0.0 {
+                        bookmark.seconds.clamp(0.0, duration)
+                    } else {
+                        bookmark.seconds.max(0.0)
+                    }
+                } else {
+                    0.0
+                };
+                (index, secs)
             }
-        } else {
-            0.0
+            None => (0, 0.0),
         };
         self.queue.sequence = tracks;
         self.queue.explicit_start = explicit_start;
@@ -986,6 +1036,15 @@ impl Worker {
         self.clock.playing = false;
         self.clock.level = 0.0;
         self.queue_dirty = true;
+        self.last_bookmark_state = Some((
+            self.queue.sequence.get(start).map(|t| t.id.clone()),
+            start,
+            self.queue.sequence.len(),
+            explicit_start,
+            false,
+        ));
+        self.last_bookmark_seconds = seconds;
+        self.last_bookmark_at = std::time::Instant::now();
     }
     fn transport(&mut self, transport: Transport) -> Result<()> {
         if matches!(transport, Transport::Play | Transport::Toggle)
@@ -1018,6 +1077,9 @@ impl Worker {
                         && let Some(engine) = &self.engine
                     {
                         engine.seek(seconds);
+                        // Retain the restored playhead until the engine echoes expected_sequence
+                        // so UI/bookmark observers never see a transient 0:00 flash.
+                        self.clock.seconds = seconds;
                     }
                 }
                 Transport::Pause => {}
@@ -1217,10 +1279,54 @@ impl Worker {
             self.last_media = Some(identity);
             observer(NowPlaying {
                 album,
-                track: current,
+                track: current.clone(),
                 playing: self.clock.playing,
                 seconds: self.clock.seconds,
             });
+        }
+        if let Some(observer) = &self.bookmark_observer
+            && !self.queue.sequence.iter().any(|t| t.id.library == "demo")
+        {
+            let state = (
+                current.as_ref().map(|t| t.id.clone()),
+                self.clock.track,
+                self.queue.sequence.len(),
+                self.queue.explicit_start,
+                self.clock.playing,
+            );
+            let playing_stopped = self
+                .last_bookmark_state
+                .as_ref()
+                .is_some_and(|prev| prev.4 && !state.4);
+            let structure_changed = self.last_bookmark_state.as_ref().is_some_and(|prev| {
+                prev.0 != state.0 || prev.1 != state.1 || prev.2 != state.2 || prev.3 != state.3
+            });
+            let started_fresh =
+                self.last_bookmark_state.is_none() && !self.queue.sequence.is_empty();
+            let seeked = self.last_bookmark_state.is_some()
+                && !structure_changed
+                && (self.clock.seconds - self.last_bookmark_seconds).abs() >= 2.0;
+            let periodic =
+                self.clock.playing && self.last_bookmark_at.elapsed() >= Duration::from_secs(5);
+            if playing_stopped || structure_changed || started_fresh || seeked || periodic {
+                let bookmark =
+                    (!self.queue.sequence.is_empty()).then(|| amp_core::PlaybackBookmark {
+                        tracks: self.queue.sequence.clone(),
+                        index: self.clock.track,
+                        seconds: if self.clock.seconds.is_finite() {
+                            self.clock.seconds.max(0.0)
+                        } else {
+                            0.0
+                        },
+                        explicit_start: Some(self.queue.explicit_start),
+                    });
+                self.last_bookmark_state = Some(state);
+                self.last_bookmark_seconds = self.clock.seconds;
+                self.last_bookmark_at = std::time::Instant::now();
+                observer(bookmark);
+            } else if self.last_bookmark_state.is_some() {
+                self.last_bookmark_seconds = self.clock.seconds;
+            }
         }
     }
 }

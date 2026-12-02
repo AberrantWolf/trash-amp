@@ -898,6 +898,11 @@ fn action(ui: &PlayerWindow, s: &mut State, detail: bool, i: i32, verb: BrowseAc
                     ui.set_browser_selected(i);
                 }
                 let tracks = context_tracks(s, detail, i as usize);
+                if let Some(first) = tracks.first()
+                    && show_blocked_track(ui, first)
+                {
+                    return;
+                }
                 if !tracks.is_empty() {
                     s.playback.play_list_from(tracks);
                     ui.set_status("Playing from track".into());
@@ -1052,6 +1057,15 @@ pub(super) fn clear_track_context(s: &mut State) {
     s.browser.pending_open = None;
     s.browser.pending_track = None;
 }
+pub(super) fn refresh_artwork(ui: &PlayerWindow, s: &mut State) {
+    render_browser(ui, s);
+    if ui.get_artist_view()
+        && let Some(target) = s.browser.detail.clone()
+    {
+        show_target(ui, s, &target);
+    }
+}
+
 pub(super) fn mode_changed(ui: &PlayerWindow, s: &mut State) {
     s.browser.pending_open = None;
     ui.set_browser_y(0.0);
@@ -1140,6 +1154,9 @@ pub(super) fn restore_view(ui: &PlayerWindow, s: &mut State, view: &amp_core::Vi
 
     s.browser.query = view.query.clone();
     ui.set_search_text(view.query.as_str().into());
+    if !s.browser.query.trim().is_empty() {
+        schedule(s);
+    }
     if let Some(detail) = &view.detail {
         let target = view_to_target(detail);
         s.browser.detail = Some(target.clone());
@@ -1148,6 +1165,8 @@ pub(super) fn restore_view(ui: &PlayerWindow, s: &mut State, view: &amp_core::Vi
         && let Some(index) = s.library.albums.iter().position(|a| &a.id == album_id)
     {
         select(ui, s, index);
+    }
+    if s.selected.is_some() && !ui.get_artist_view() {
         let track_count = ui.get_tracks().row_count() as i32;
         if view.selected_track >= 0 && view.selected_track < track_count {
             ui.set_selected_track(view.selected_track);
@@ -1165,7 +1184,9 @@ pub(super) fn restore_view(ui: &PlayerWindow, s: &mut State, view: &amp_core::Vi
             ui.set_home(false);
             ui.set_lists_open(false);
             ui.set_settings(false);
-            ui.set_show_library(view.show_library);
+            let show_library = view.show_library
+                || (s.selected.is_none() && !ui.get_artist_view() && !view.show_queue);
+            ui.set_show_library(show_library);
             ui.set_show_queue(view.show_queue);
         }
         amp_core::ViewMode::Lists => {
