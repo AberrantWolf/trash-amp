@@ -33,7 +33,7 @@ export component ListCardItem inherits Rectangle {
             if event.text == Key.Return || event.text == " " { root.open(); return accept; }
             return reject;
         }
-        Rectangle { width: 2px; height: 100%; visible: focus.has-focus; background: Theme.accent; }
+        Rectangle { x: 0px; width: 2px; height: 100%; visible: focus.has-focus; background: Theme.accent; }
         touch := TouchArea { clicked => { focus.focus(); root.open(); } }
         HorizontalLayout {
             padding: 6px; padding-left: 8px; spacing: 12px;
@@ -79,7 +79,7 @@ export component ListEntryItem inherits Rectangle {
             if root.editable && !root.busy && event.modifiers.alt && event.text == Key.DownArrow && !root.last { root.move-down(); return accept; }
             return reject;
         }
-        Rectangle { width: 2px; height: 100%; visible: focus.has-focus; background: Theme.accent; }
+        Rectangle { x: 0px; width: 2px; height: 100%; visible: focus.has-focus && !root.tap-to-play; background: Theme.accent; }
         touch := TouchArea {
             clicked => { focus.focus(); root.select(); if root.tap-to-play { root.play(); } }
             double-clicked => { if !root.tap-to-play { root.play(); } }

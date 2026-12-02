@@ -43,7 +43,7 @@ export component BrowserItem inherits Rectangle {
                 if (event.text == Key.Return) { if root.item.kind == BrowserRowKind.track { root.play(); } else { root.activate(); } return accept; }
                 return reject;
             }
-            Rectangle { width: 2px; height: 100%; visible: focus.has-focus; background: Theme.accent; }
+            Rectangle { x: 0px; width: 2px; height: 100%; visible: focus.has-focus && !root.tap-to-play; background: Theme.accent; }
             touch := TouchArea {
                 enabled: root.item.kind != BrowserRowKind.section-header && root.item.kind != BrowserRowKind.status-note;
                 clicked => { focus.focus(); if root.item.kind == BrowserRowKind.track { root.pointer-activate(); } else { root.activate(); } }
