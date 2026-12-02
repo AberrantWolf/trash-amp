@@ -4,11 +4,17 @@ use amp_collector::{
 use collector_client::{ConnectionTrust, Pairing};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[derive(Default)]
-struct MemorySecrets(Mutex<HashMap<ConnectionKey, EnrolledCredential>>);
+struct MemorySecrets {
+    items: Mutex<HashMap<ConnectionKey, EnrolledCredential>>,
+    loads: AtomicUsize,
+}
 
 impl NativeCredentialStorage for MemorySecrets {
     fn save(&self, value: &EnrolledCredential) -> ids::Result<()> {
@@ -16,14 +22,15 @@ impl NativeCredentialStorage for MemorySecrets {
             server_id: value.server_id,
             user_id: value.user_id.ok_or(ids::Error::Unauthenticated)?,
         };
-        self.0.lock().unwrap().insert(key, value.clone());
+        self.items.lock().unwrap().insert(key, value.clone());
         Ok(())
     }
     fn load(&self, key: ConnectionKey) -> ids::Result<Option<EnrolledCredential>> {
-        Ok(self.0.lock().unwrap().get(&key).cloned())
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.items.lock().unwrap().get(&key).cloned())
     }
     fn remove(&self, key: ConnectionKey) -> ids::Result<()> {
-        self.0.lock().unwrap().remove(&key);
+        self.items.lock().unwrap().remove(&key);
         Ok(())
     }
     fn load_legacy(&self, _: ids::ServerId) -> ids::Result<Option<EnrolledCredential>> {
@@ -148,4 +155,60 @@ async fn renew_if_needed_skips_fresh_credentials_and_adopts_storage_updates() {
     assert!(!adapter.renew_if_needed(key, &stale_client).await.unwrap());
     assert_eq!(stale_client.credential().credential, "rotated-secret");
     assert_eq!(stale_client.credential().expires_at, rotated.expires_at);
+}
+
+#[test]
+fn cached_client_reuses_credential_storage_and_invalidates_on_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let adapter = Adapter::with_credentials(dir.path(), secrets.clone()).unwrap();
+    let credential = sample_credential(
+        chrono::Utc::now() + chrono::Duration::days(20),
+        ConnectionTrust::SystemHttps,
+    );
+    let key = adapter
+        .save_connection(&credential, "https://cached.example".into())
+        .unwrap();
+    let remote = amp_collector::RemoteTrack {
+        key,
+        item: ids::ItemId::new(),
+        collection: ids::CollectionId::new(),
+        source: ids::RepresentationId::new(),
+        capture: ids::CaptureId::new(),
+        position: 1,
+        audio: None,
+    };
+    let track = amp_core::Track {
+        id: amp_core::ItemId {
+            library: format!("{}/{}", key.server_id, key.user_id),
+            provider: "collector".into(),
+            item: "track-1".into(),
+        },
+        title: "Song".into(),
+        artist: "Artist".into(),
+        number: 1,
+        disc: 1,
+        duration_seconds: 1.0,
+        availability: amp_core::Availability::Available,
+        scan_status: None,
+        blocked_reason: None,
+        source: None,
+        access: amp_core::MediaAccess::Managed {
+            provider: "collector".into(),
+            item: serde_json::to_string(&remote).unwrap(),
+        },
+    };
+
+    assert_eq!(secrets.loads.load(Ordering::Relaxed), 0);
+    let _ = adapter.can_play(&track);
+    assert_eq!(secrets.loads.load(Ordering::Relaxed), 1);
+    // Repeated lookups reuse the cached client without touching credential storage again.
+    let _ = adapter.can_play(&track);
+    let _ = adapter.can_play(&track);
+    assert_eq!(secrets.loads.load(Ordering::Relaxed), 1);
+
+    // Removing the connection invalidates the cached client so storage is queried again.
+    adapter.remove(key).unwrap();
+    assert!(!adapter.can_play(&track));
+    assert_eq!(secrets.loads.load(Ordering::Relaxed), 2);
 }

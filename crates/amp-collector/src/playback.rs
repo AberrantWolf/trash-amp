@@ -118,6 +118,10 @@ pub enum PlaybackFormat {
     LowBandwidth { bitrate_kbps: u16 },
 }
 
+/// Initial range size requested on seekable stream open: large enough for
+/// container headers and initial audio frames without blocking on 256 KiB.
+const INITIAL_CHUNK: u64 = 64 * 1024;
+
 impl Adapter {
     pub fn playback_format(&self) -> Result<PlaybackFormat> {
         Ok(self.get("settings", "playback-format")?.unwrap_or_default())
@@ -145,23 +149,45 @@ impl Adapter {
                 api::MusicTrackAvailabilityState::Available { .. }
             )
         });
-        let client = self.client(remote.key)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let client = self.cached_client(remote.key)?;
+        let runtime = crate::runtime()?;
         let cancellation = self.media_cancellation(remote.key);
         let result = runtime.block_on(cancellable(&cancellation, async {
-            let routes = respond(async {
-                Ok(client
-                    .get(client.api_url("api/v1/playback/routes")?)?
-                    .send()
-                    .await?)
-            })
-            .await?;
-            if routes.status() == StatusCode::NOT_FOUND && saved {
-                return Ok(None);
-            }
-            let descriptor = respond(playback_descriptor(routes, remote.key)).await?;
+            let descriptor = if let Some(cached) = self.cached_routes(remote.key) {
+                match cached {
+                    Some(descriptor) => descriptor,
+                    None if saved => return Ok(None),
+                    None => {
+                        let routes = respond(async {
+                            Ok(client
+                                .get(client.api_url("api/v1/playback/routes")?)?
+                                .send()
+                                .await?)
+                        })
+                        .await?;
+                        let descriptor = respond(playback_descriptor(routes, remote.key)).await?;
+                        self.cache_routes(remote.key, Some(descriptor.clone()));
+                        descriptor
+                    }
+                }
+            } else {
+                let routes = respond(async {
+                    Ok(client
+                        .get(client.api_url("api/v1/playback/routes")?)?
+                        .send()
+                        .await?)
+                })
+                .await?;
+                if routes.status() == StatusCode::NOT_FOUND {
+                    self.cache_routes(remote.key, None);
+                    if saved {
+                        return Ok(None);
+                    }
+                }
+                let descriptor = respond(playback_descriptor(routes, remote.key)).await?;
+                self.cache_routes(remote.key, Some(descriptor.clone()));
+                descriptor
+            };
             if !descriptor.remote_media_allowed {
                 if saved {
                     return Ok(None);
@@ -198,7 +224,13 @@ impl Adapter {
             }
             // Keep the enrolled client's TLS, credential scope and redirect policy.
             // Each body read has its own idle timeout.
-            let request = client.get(url.clone())?.timeout(Duration::MAX);
+            // Request an initial byte range so seekable tracks return 206 with the
+            // first chunk ready to decode instead of starting and discarding a full GET.
+            // Live-encoded streams ignore Range and reply 200 OK without Accept-Ranges.
+            let mut request = client.get(url.clone())?.timeout(Duration::MAX);
+            if position.is_zero() || format == PlaybackFormat::Original {
+                request = request.header(header::RANGE, format!("bytes=0-{}", INITIAL_CHUNK - 1));
+            }
             let response = respond(async { Ok(request.send().await?) }).await?;
             // Older servers either lack this endpoint or reject the mode query.
             // Application errors on the current route use Collector's JSON envelope.
@@ -209,59 +241,149 @@ impl Adapter {
             if legacy && saved {
                 return Ok(None);
             }
-            let response = response.error_for_status()?;
+            let mut response = response.error_for_status()?;
+            if response.status() == StatusCode::PARTIAL_CONTENT {
+                let (end, length) = header_text(response.headers(), header::CONTENT_RANGE)
+                    .and_then(parse_initial_content_range)
+                    .context("Collector did not report a valid initial audio range")?;
+                let etag = header_text(response.headers(), header::ETAG)
+                    .filter(|value| {
+                        value.len() >= 2 && value.starts_with('"') && value.ends_with('"')
+                    })
+                    .context("Collector did not report a strong audio validator")?
+                    .to_owned();
+                let media_type = header_text(response.headers(), header::CONTENT_TYPE)
+                    .and_then(|value| value.split(';').next())
+                    .context("Collector did not report the audio format")?
+                    .to_owned();
+                let wanted = usize::try_from(end + 1).context("Initial audio range too large")?;
+                let mut initial = Vec::with_capacity(wanted);
+                while let Some(chunk) = idle(async { Ok(response.chunk().await?) }).await? {
+                    anyhow::ensure!(
+                        chunk.len() <= wanted - initial.len(),
+                        "Oversized initial audio range"
+                    );
+                    initial.extend_from_slice(&chunk);
+                }
+                if initial.len() != wanted {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Truncated initial audio range",
+                    )
+                    .into());
+                }
+                return Ok(Some(OpenedStream::InitialRange {
+                    url,
+                    media_type,
+                    length,
+                    etag,
+                    initial,
+                }));
+            }
             anyhow::ensure!(
                 response.status() == StatusCode::OK,
                 "Unexpected Collector playback response"
             );
-            Ok(Some((url, response)))
+            Ok(Some(OpenedStream::Response { url, response }))
         }));
+        if result.is_err() {
+            self.invalidate_routes(remote.key);
+        }
         if !matches!(result, Ok(Some(_))) {
             cancellation.cancel();
         }
-        let Some((url, response)) = result? else {
+        let Some(opened) = result? else {
             return Ok(None);
         };
         let connection = PlaybackConnection {
             runtime,
             cancellation,
         };
-        let headers = response.headers();
-        let media_type = header_text(headers, header::CONTENT_TYPE)
-            .and_then(|value| value.split(';').next())
-            .context("Collector did not report the audio format")?;
-        let (extension, sequential_codec) = playback_audio_type(format, media_type)?;
+        match opened {
+            OpenedStream::InitialRange {
+                url,
+                media_type,
+                length,
+                etag,
+                initial,
+            } => {
+                let (extension, _) = playback_audio_type(format, &media_type)?;
+                let hint = MediaHint::new(Some(length), Some(extension), Some(&media_type));
+                let file = HttpFile {
+                    connection,
+                    url,
+                    client,
+                    etag,
+                    length,
+                    position: 0,
+                    range: Some((0, io::Cursor::new(initial))),
+                };
+                Ok(Some(MediaInput::Encoded(ByteSource::new(file, hint))))
+            }
+            OpenedStream::Response { url, response } => {
+                let headers = response.headers();
+                let media_type = header_text(headers, header::CONTENT_TYPE)
+                    .and_then(|value| value.split(';').next())
+                    .context("Collector did not report the audio format")?;
+                let (extension, sequential_codec) = playback_audio_type(format, media_type)?;
 
-        if header_text(headers, header::ACCEPT_RANGES) != Some("bytes") {
-            let codec = sequential_codec.context("Collector returned audio without byte ranges")?;
-            return Ok(Some(MediaInput::Streamed(Box::new(StreamDecoder::open(
-                HttpStream::new(connection, response),
-                codec,
-            )?))));
+                if header_text(headers, header::ACCEPT_RANGES) != Some("bytes") {
+                    let codec =
+                        sequential_codec.context("Collector returned audio without byte ranges")?;
+                    return Ok(Some(MediaInput::Streamed(Box::new(StreamDecoder::open(
+                        HttpStream::new(connection, response),
+                        codec,
+                    )?))));
+                }
+
+                let length = header_text(headers, header::CONTENT_LENGTH)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|length| *length > 0)
+                    .context("Collector did not report the audio length")?;
+                let etag = header_text(headers, header::ETAG)
+                    .filter(|value| {
+                        value.len() >= 2 && value.starts_with('"') && value.ends_with('"')
+                    })
+                    .context("Collector did not report a strong audio validator")?
+                    .to_owned();
+                let hint = MediaHint::new(Some(length), Some(extension), Some(media_type));
+                drop(response);
+                let file = HttpFile {
+                    connection,
+                    url,
+                    client,
+                    etag,
+                    length,
+                    position: 0,
+                    range: None,
+                };
+                // AudioDecoder seeks every format, and detects Opus in .ogg from its header.
+                Ok(Some(MediaInput::Encoded(ByteSource::new(file, hint))))
+            }
         }
-
-        let length = header_text(headers, header::CONTENT_LENGTH)
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|length| *length > 0)
-            .context("Collector did not report the audio length")?;
-        let etag = header_text(headers, header::ETAG)
-            .filter(|value| value.len() >= 2 && value.starts_with('"') && value.ends_with('"'))
-            .context("Collector did not report a strong audio validator")?
-            .to_owned();
-        let hint = MediaHint::new(Some(length), Some(extension), Some(media_type));
-        drop(response);
-        let file = HttpFile {
-            connection,
-            url,
-            client,
-            etag,
-            length,
-            position: 0,
-            range: None,
-        };
-        // AudioDecoder seeks every format, and detects Opus in .ogg from its header.
-        Ok(Some(MediaInput::Encoded(ByteSource::new(file, hint))))
     }
+}
+
+enum OpenedStream {
+    InitialRange {
+        url: Url,
+        media_type: String,
+        length: u64,
+        etag: String,
+        initial: Vec<u8>,
+    },
+    Response {
+        url: Url,
+        response: reqwest::Response,
+    },
+}
+
+fn parse_initial_content_range(header: &str) -> Option<(u64, u64)> {
+    let rest = header.strip_prefix("bytes 0-")?;
+    let (end, total) = rest.split_once('/')?;
+    let end: u64 = end.parse().ok()?;
+    let total: u64 = total.parse().ok()?;
+    (total > 0 && end < total && end < INITIAL_CHUNK).then_some((end, total))
 }
 
 fn playback_audio_type(
@@ -314,7 +436,7 @@ pub(super) fn online_availability(remote: &RemoteTrack) -> Availability {
 }
 
 struct PlaybackConnection {
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Handle,
     cancellation: MediaCancellation,
 }
 
@@ -376,7 +498,7 @@ fn header_text(headers: &header::HeaderMap, name: header::HeaderName) -> Option<
 struct HttpFile {
     connection: PlaybackConnection,
     url: Url,
-    client: EnrolledClient,
+    client: Arc<EnrolledClient>,
     etag: String,
     length: u64,
     position: u64,
@@ -602,5 +724,21 @@ mod tests {
             frames += chunk.frame_count();
         }
         assert_eq!(frames, 6_000, "Half of the quarter-second fixture remains");
+    }
+
+    #[test]
+    fn initial_content_range_parser_validates_bounds() {
+        assert_eq!(
+            parse_initial_content_range("bytes 0-65535/1048576"),
+            Some((65_535, 1_048_576))
+        );
+        assert_eq!(
+            parse_initial_content_range("bytes 0-10239/10240"),
+            Some((10_239, 10_240))
+        );
+        assert_eq!(parse_initial_content_range("bytes 10-65535/1048576"), None);
+        assert_eq!(parse_initial_content_range("bytes 0-65536/1048576"), None);
+        assert_eq!(parse_initial_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_initial_content_range("bytes 0-0/0"), None);
     }
 }
