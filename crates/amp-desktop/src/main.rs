@@ -43,6 +43,7 @@ fn main() -> anyhow::Result<()> {
                 .data_local_dir()
                 .to_owned()
         });
+    let _ = amp_app::logging::init(&data_dir.join("logs"));
     let collector = amp_collector::Adapter::open(&data_dir.join("collector"))?;
     let mut resolvers = amp_audio::ResolverRegistry::default();
     resolvers.register("collector", collector.clone())?;

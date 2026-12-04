@@ -412,22 +412,40 @@ impl AudioReader {
             MediaAccess::Managed { provider, .. } => {
                 let position =
                     Duration::from_secs_f64(output_frame as f64 / f64::from(output_rate));
+                let open_started = std::time::Instant::now();
                 let input = resolver
                     .context(format!("{provider}: playback adapter unavailable"))?
                     .open_at(track, position)?;
+                let resolve_ms = open_started.elapsed().as_millis();
                 let streamed = matches!(input, MediaInput::Streamed(_));
+                let kind = match &input {
+                    MediaInput::Encoded(_) => "encoded",
+                    MediaInput::Decoded(_) => "decoded",
+                    MediaInput::Streamed(_) => "streamed",
+                };
+                let decode_started = std::time::Instant::now();
                 let mut decoder: Box<dyn PcmReader> = match input {
                     MediaInput::Encoded(source) => Box::new(AudioDecoder::open(source)?),
                     MediaInput::Decoded(reader) | MediaInput::Streamed(reader) => reader,
                 };
+                let decoder_open_ms = decode_started.elapsed().as_millis();
                 if decoder.format().channels() > 2 {
                     bail!("Multichannel playback requires an explicit channel mapper")
                 }
                 let rate = decoder.format().sample_rate();
                 let frame = scale_frame(output_frame, output_rate, rate);
+                let seek_started = std::time::Instant::now();
                 if frame > 0 && !streamed {
                     decoder.seek_exact(FramePosition(frame))?;
                 }
+                let seek_ms = if frame > 0 && !streamed {
+                    seek_started.elapsed().as_millis()
+                } else {
+                    0
+                };
+                log::info!(
+                    "managed track opened: provider={provider} kind={kind} rate={rate} resolve={resolve_ms}ms decoder_open={decoder_open_ms}ms seek={seek_ms}ms"
+                );
                 Ok(Self {
                     source: decoder,
                     buffered: VecDeque::new(),
