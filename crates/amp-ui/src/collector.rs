@@ -193,34 +193,7 @@ fn connection_error(ui: &PlayerWindow, message: String) {
     ui.set_error_message(message.into());
 }
 fn runtime() -> anyhow::Result<&'static tokio::runtime::Handle> {
-    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Handle, String>> =
-        std::sync::OnceLock::new();
-    match RUNTIME.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
-        std::thread::Builder::new()
-            .name("amp-collector-io".into())
-            .spawn(move || {
-                match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => {
-                        let handle = rt.handle().clone();
-                        let _ = tx.send(Ok(handle));
-                        rt.block_on(std::future::pending::<()>());
-                    }
-                    Err(error) => {
-                        let _ = tx.send(Err(error.to_string()));
-                    }
-                }
-            })
-            .map_err(|error| format!("Start Collector async runtime: {error}"))?;
-        rx.recv()
-            .map_err(|_| "Collector async runtime exited during startup".to_owned())?
-    }) {
-        Ok(handle) => Ok(handle),
-        Err(message) => anyhow::bail!("{message}"),
-    }
+    amp_collector::runtime()
 }
 fn install(ui: &PlayerWindow, state: &Rc<RefCell<State>>, view: &View, downloads: &[Download]) {
     let mut s = state.borrow_mut();
@@ -1919,20 +1892,28 @@ impl Controller {
                 state
                     .selected
                     .and_then(|index| state.library.albums.get(index))
-                    .map(|a| a.id.clone())
+                    .map(|a| (a.id.clone(), a.tracks.is_empty()))
             }
         };
         let key = self.view.borrow().selected.filter(|key| {
             catalog.generation == self.generation.current()
                 && catalog.source == CatalogSource::External(amp_collector::source_id(*key))
         });
+        let selected_empty = selected.as_ref().is_some_and(|(_, empty)| *empty);
         let album = key
-            .zip(selected)
+            .zip(selected.map(|(id, _)| id))
             .map(|(key, id)| (catalog.generation, key, id));
         if !self.album_request.keep_target(album.as_ref()) {
             ui.set_collector_album_loading(false);
         }
-        if catalog.source_online == Some(true)
+        let can_load_album = catalog.source_online == Some(true) || {
+            let view = self.view.borrow();
+            selected_empty
+                && (catalog.scanning || view.online)
+                && !view.connection.needs_auth()
+                && key.is_some_and(|k| view.connections.iter().any(|c| c.key == k && !c.removed))
+        };
+        if can_load_album
             && let Some((v, key, id)) = album
             && let Some(ticket) = self.album_request.begin((v, key, id.clone()))
         {
@@ -2108,6 +2089,18 @@ impl Controller {
                         ui.set_connection_status(
                             format_connection_status(status, online, snapshot.updated).into(),
                         );
+                    }
+                    if recovered {
+                        let empty_selected = {
+                            let state = self.state.borrow();
+                            state
+                                .selected
+                                .and_then(|index| state.library.albums.get(index))
+                                .is_some_and(|album| album.tracks.is_empty())
+                        };
+                        if empty_selected {
+                            self.album_request.cancel();
+                        }
                     }
                     if recovered
                         && catalog.generation == current

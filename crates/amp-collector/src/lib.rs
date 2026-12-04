@@ -22,14 +22,47 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
 };
+
+/// Shared Tokio runtime for Collector I/O so pooled HTTP/TLS connections stay
+/// alive across catalog refreshes, album loads, artwork fetches, and playback.
+pub fn runtime() -> Result<&'static tokio::runtime::Handle> {
+    static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Handle, String>> = OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<std::result::Result<tokio::runtime::Handle, String>>(1);
+        std::thread::Builder::new()
+            .name("amp-collector-io".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        let handle = rt.handle().clone();
+                        let _ = tx.send(Ok(handle));
+                        rt.block_on(std::future::pending::<()>());
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(error.to_string()));
+                    }
+                }
+            })
+            .map_err(|error| format!("Start Collector async runtime: {error}"))?;
+        rx.recv()
+            .map_err(|_| "Collector async runtime exited during startup".to_owned())?
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(message) => bail!("{message}"),
+    }
+}
 
 /// The platform credential store, named for user-facing messages.
 const CREDENTIAL_STORE: &str = if cfg!(any(target_os = "macos", target_os = "ios")) {
@@ -206,6 +239,12 @@ pub struct ListCommand {
 }
 type LoadedAlbumTracks = BTreeMap<(ConnectionKey, String), (String, Vec<Track>)>;
 const RENEWAL_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(600);
+const PLAYBACK_ROUTES_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct CachedRoutes {
+    fetched_at: std::time::Instant,
+    descriptor: Option<api::LocalPlaybackDescriptor>,
+}
 
 #[derive(Default)]
 struct RenewalGate {
@@ -226,6 +265,8 @@ pub struct Adapter {
     staged: Mutex<BTreeMap<ConnectionKey, (u64, Snapshot)>>,
     download_token: Mutex<Option<MediaCancellation>>,
     renewals: Mutex<BTreeMap<ConnectionKey, Arc<RenewalGate>>>,
+    clients: Mutex<HashMap<(ConnectionKey, tokio::runtime::Id), Arc<EnrolledClient>>>,
+    routes: Mutex<BTreeMap<ConnectionKey, CachedRoutes>>,
 }
 impl amp_app::downloads::Backend for Adapter {
     fn pending(&self) -> Result<Vec<Track>> {
@@ -316,6 +357,8 @@ impl Adapter {
             staged: Mutex::new(BTreeMap::new()),
             download_token: Mutex::new(None),
             renewals: Mutex::new(BTreeMap::new()),
+            clients: Mutex::new(HashMap::new()),
+            routes: Mutex::new(BTreeMap::new()),
         }))
     }
     fn put(&self, kind: &str, id: &str, value: &impl Serialize) -> Result<()> {
@@ -347,17 +390,32 @@ impl Adapter {
             .optional()?;
         if let Some(raw) = previous {
             let latest: Snapshot = serde_json::from_str(&raw)?;
+            let latest_albums: HashMap<(&str, &str, &str), usize> = latest
+                .library
+                .albums
+                .iter()
+                .enumerate()
+                .map(|(index, album)| {
+                    (
+                        (
+                            album.id.library.as_str(),
+                            album.id.provider.as_str(),
+                            album.id.item.as_str(),
+                        ),
+                        index,
+                    )
+                })
+                .collect();
             for album in &mut snapshot.library.albums {
                 if latest.album_revisions.get(&album.id.item)
                     == snapshot.album_revisions.get(&album.id.item)
                 {
-                    if let Some(current) = latest
-                        .library
-                        .albums
-                        .iter()
-                        .find(|current| current.id == album.id)
-                    {
-                        album.tracks = current.tracks.clone();
+                    if let Some(&index) = latest_albums.get(&(
+                        album.id.library.as_str(),
+                        album.id.provider.as_str(),
+                        album.id.item.as_str(),
+                    )) {
+                        album.tracks = latest.library.albums[index].tracks.clone();
                     }
                     if let Some(revision) = latest.track_revisions.get(&album.id.item) {
                         snapshot
@@ -431,6 +489,30 @@ impl Adapter {
             .map(|s| serde_json::from_str(&s).map_err(Into::into))
             .transpose()
     }
+    fn all_album_tracks(
+        &self,
+        key: ConnectionKey,
+    ) -> Result<HashMap<String, (String, Vec<Track>)>> {
+        let base = connection_id(key);
+        let prefix = format!("{base}/");
+        // '/' is ASCII 47 and '0' is ASCII 48, so [prefix, upper) bounds all keys with this prefix.
+        let upper = format!("{base}0");
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT id, value FROM records WHERE kind='album_tracks' AND id >= ?1 AND id < ?2",
+        )?;
+        let rows = stmt.query_map(params![prefix, upper], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut tracks = HashMap::new();
+        for row in rows {
+            let (id, value) = row?;
+            if let Some(item) = id.strip_prefix(&prefix) {
+                tracks.insert(item.to_owned(), serde_json::from_str(&value)?);
+            }
+        }
+        Ok(tracks)
+    }
     fn all<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
         let db = self.db.lock().unwrap();
         let mut statement = db.prepare("SELECT value FROM records WHERE kind=? ORDER BY id")?;
@@ -497,11 +579,15 @@ impl Adapter {
             },
         )?;
         self.renewals.lock().unwrap().remove(&key);
+        self.clients.lock().unwrap().retain(|(k, _), _| *k != key);
+        self.routes.lock().unwrap().remove(&key);
         Ok(key)
     }
     pub fn remove(&self, key: ConnectionKey) -> Result<()> {
         self.secrets.remove(key)?;
         self.renewals.lock().unwrap().remove(&key);
+        self.clients.lock().unwrap().retain(|(k, _), _| *k != key);
+        self.routes.lock().unwrap().remove(&key);
         for (connection, token) in self.media.lock().unwrap().iter() {
             if *connection == key {
                 token.cancel()
@@ -518,6 +604,46 @@ impl Adapter {
     }
     pub fn client(&self, key: ConnectionKey) -> Result<EnrolledClient> {
         Ok(EnrolledClient::from_storage(self.secrets.as_ref(), key)?)
+    }
+    /// Return a cached `EnrolledClient` scoped to the active Tokio runtime so
+    /// pooled HTTP/TLS connections are reused without crossing runtime boundaries.
+    pub(crate) fn cached_client(&self, key: ConnectionKey) -> Result<Arc<EnrolledClient>> {
+        let runtime_id = tokio::runtime::Handle::try_current()
+            .map(|handle| handle.id())
+            .or_else(|_| crate::runtime().map(|handle| handle.id()))?;
+        let cache_key = (key, runtime_id);
+        if let Some(client) = self.clients.lock().unwrap().get(&cache_key).cloned() {
+            return Ok(client);
+        }
+        let client = Arc::new(EnrolledClient::from_storage(self.secrets.as_ref(), key)?);
+        let mut clients = self.clients.lock().unwrap();
+        Ok(clients.entry(cache_key).or_insert(client).clone())
+    }
+    pub(crate) fn cached_routes(
+        &self,
+        key: ConnectionKey,
+    ) -> Option<Option<api::LocalPlaybackDescriptor>> {
+        let routes = self.routes.lock().unwrap();
+        routes
+            .get(&key)
+            .filter(|entry| entry.fetched_at.elapsed() < PLAYBACK_ROUTES_TTL)
+            .map(|entry| entry.descriptor.clone())
+    }
+    pub(crate) fn cache_routes(
+        &self,
+        key: ConnectionKey,
+        descriptor: Option<api::LocalPlaybackDescriptor>,
+    ) {
+        self.routes.lock().unwrap().insert(
+            key,
+            CachedRoutes {
+                fetched_at: std::time::Instant::now(),
+                descriptor,
+            },
+        );
+    }
+    pub(crate) fn invalidate_routes(&self, key: ConnectionKey) {
+        self.routes.lock().unwrap().remove(&key);
     }
     /// Return the saved server URL and, for pinned LAN servers, the saved pairing JSON
     /// so the UI can re-enroll an expired or revoked connection in one step.
@@ -598,21 +724,34 @@ impl Adapter {
     pub fn connection_status(&self, key: ConnectionKey) -> (ConnectionState, Option<i64>) {
         let mut expires_in_days = match self.secrets.load(key) {
             Ok(Some(credential)) => {
+                // If storage was updated externally (e.g. re-enrollment), drop any stale cached client.
+                let stale = self.clients.lock().unwrap().iter().any(|((k, _), cached)| {
+                    *k == key && {
+                        let current = cached.credential();
+                        current.credential_id != credential.credential_id
+                            || current.credential != credential.credential
+                    }
+                });
+                if stale {
+                    self.clients.lock().unwrap().retain(|(k, _), _| *k != key);
+                    self.routes.lock().unwrap().remove(&key);
+                }
                 let remaining = credential.expires_at.timestamp() - now() as i64;
                 if remaining <= 0 {
                     return (ConnectionState::AuthExpired, Some(0));
                 }
                 Some((remaining + 86_399) / 86_400)
             }
-            Ok(None) | Err(_) => return (ConnectionState::Disconnected, None),
+            Ok(None) | Err(_) => {
+                self.clients.lock().unwrap().retain(|(k, _), _| *k != key);
+                self.routes.lock().unwrap().remove(&key);
+                return (ConnectionState::Disconnected, None);
+            }
         };
-        let Ok(client) = self.client(key) else {
+        let Ok(client) = self.cached_client(key) else {
             return (ConnectionState::Disconnected, expires_in_days);
         };
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
+        let Ok(runtime) = crate::runtime() else {
             return (ConnectionState::Disconnected, expires_in_days);
         };
         match runtime.block_on(client.collections()) {
@@ -670,6 +809,7 @@ impl Adapter {
                             .send()
                             .await?;
                         let descriptor = playback::playback_descriptor(response, key).await?;
+                        self.cache_routes(key, Some(descriptor.clone()));
                         Ok::<_, anyhow::Error>(if descriptor.remote_media.is_some() {
                             ConnectionState::Direct
                         } else if descriptor.remote_media_allowed {
@@ -863,6 +1003,36 @@ impl Adapter {
         self.refresh_catalog(key, cancelled, progress, &|_| {})
             .await
     }
+    async fn prepare_refresh(
+        &self,
+        key: ConnectionKey,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(amp_app::sources::SourceProgress),
+    ) -> Result<(Arc<EnrolledClient>, Vec<api::ClientCollection>)> {
+        progress(amp_app::sources::SourceProgress {
+            completed: 0,
+            total: None,
+            message: "Checking login…".into(),
+        });
+        let client = self.cached_client(key)?;
+        remote_read(cancelled, client.principal()).await?;
+        check(cancelled)?;
+        match remote_read(cancelled, self.renew_if_needed(key, &client)).await {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ids::Error>(),
+                    Some(ids::Error::CredentialRevoked | ids::Error::Unauthenticated)
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+        check(cancelled)?;
+        let collections = remote_read(cancelled, client.collections()).await?;
+        Ok((client, collections))
+    }
     pub async fn refresh_catalog(
         &self,
         key: ConnectionKey,
@@ -870,10 +1040,19 @@ impl Adapter {
         progress: &dyn Fn(amp_app::sources::SourceProgress),
         publish: &dyn Fn(&Snapshot),
     ) -> Result<Snapshot> {
+        let (client, collections) = self.prepare_refresh(key, cancelled, progress).await?;
         let started = std::time::Instant::now();
         loop {
             match self
-                .refresh_incremental(key, cancelled, progress, publish)
+                .refresh_pass(
+                    key,
+                    &client,
+                    &collections,
+                    false,
+                    cancelled,
+                    progress,
+                    publish,
+                )
                 .await
             {
                 Ok(snapshot) if !snapshot.summaries_pending => return Ok(snapshot),
@@ -916,12 +1095,36 @@ impl Adapter {
         progress: &dyn Fn(amp_app::sources::SourceProgress),
         publish: &dyn Fn(&Snapshot),
     ) -> Result<Snapshot> {
+        let (client, collections) = self.prepare_refresh(key, cancelled, progress).await?;
+        self.refresh_pass(
+            key,
+            &client,
+            &collections,
+            true,
+            cancelled,
+            progress,
+            publish,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_pass(
+        &self,
+        key: ConnectionKey,
+        client: &EnrolledClient,
+        collections: &[api::ClientCollection],
+        fetch_lists_when_pending: bool,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(amp_app::sources::SourceProgress),
+        publish: &dyn Fn(&Snapshot),
+    ) -> Result<Snapshot> {
         let epoch = self.refresh_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let previous = self.snapshot(key)?;
         self.staged.lock().unwrap().insert(
             key,
             (
                 epoch,
-                self.snapshot(key)?.unwrap_or(Snapshot {
+                previous.clone().unwrap_or(Snapshot {
                     library: Library::default(),
                     collections: Vec::new(),
                     lists: Vec::new(),
@@ -948,41 +1151,35 @@ impl Adapter {
             }
         }
         let _stage = Stage(self, key, epoch);
-        progress(amp_app::sources::SourceProgress {
-            completed: 0,
-            total: None,
-            message: "Checking login…".into(),
-        });
-        let client = self.client(key)?;
-        remote_read(cancelled, client.principal()).await?;
         check(cancelled)?;
-        match remote_read(cancelled, self.renew_if_needed(key, &client)).await {
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<ids::Error>(),
-                    Some(ids::Error::CredentialRevoked | ids::Error::Unauthenticated)
-                ) =>
-            {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
-        check(cancelled)?;
-        let collections = remote_read(cancelled, client.collections()).await?;
         let summary = remote_read(
             cancelled,
             client.library_summary(&ids::BrowseQuery::default()),
         )
         .await?;
-        let previous = self.snapshot(key)?;
+        let cached_tracks = self.all_album_tracks(key)?;
+        let previous_albums: HashMap<&str, usize> = previous
+            .as_ref()
+            .map(|p| {
+                p.library
+                    .albums
+                    .iter()
+                    .enumerate()
+                    .map(|(index, album)| (album.id.item.as_str(), index))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let collection_names: HashMap<ids::CollectionId, &str> = collections
+            .iter()
+            .map(|c| (c.id, c.name.as_str()))
+            .collect();
         let mut snapshot = Snapshot {
             library: Library {
                 id: connection_id(key),
                 root: connection_id(key),
                 ..Default::default()
             },
-            collections,
+            collections: collections.to_vec(),
             lists: Vec::new(),
             artwork: BTreeMap::new(),
             album_collections: BTreeMap::new(),
@@ -1024,17 +1221,17 @@ impl Adapter {
                     !snapshot.album_revisions.contains_key(&id),
                     "Repeated album in catalog"
                 );
-                let old = previous
-                    .as_ref()
-                    .and_then(|p| p.library.albums.iter().find(|a| a.id.item == id));
-                let cached: Option<(String, Vec<Track>)> =
-                    self.get("album_tracks", &format!("{}/{id}", connection_id(key)))?;
+                let old = previous_albums
+                    .get(id.as_str())
+                    .and_then(|&index| previous.as_ref().map(|p| &p.library.albums[index]));
+                let cached = cached_tracks.get(&id);
                 let tracks = cached
-                    .as_ref()
                     .map(|(_, tracks)| tracks.clone())
                     .unwrap_or_else(|| old.map(|a| a.tracks.clone()).unwrap_or_default());
                 if let Some((revision, _)) = cached {
-                    snapshot.track_revisions.insert(id.clone(), revision);
+                    snapshot
+                        .track_revisions
+                        .insert(id.clone(), revision.clone());
                 }
                 if let Some(revision) = previous.as_ref().and_then(|p| p.track_revisions.get(&id)) {
                     snapshot
@@ -1059,12 +1256,11 @@ impl Adapter {
                         snapshot.artwork.insert(id.clone(), old.clone());
                     }
                 }
-                let label = snapshot
-                    .collections
-                    .iter()
-                    .find(|c| c.id == row.collection_id)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_default();
+                let label = collection_names
+                    .get(&row.collection_id)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned();
                 snapshot.library.albums.push(Album {
                     metadata: Default::default(),
                     id: ItemId {
@@ -1122,53 +1318,57 @@ impl Adapter {
             snapshot.library.albums.len() == total,
             "Incomplete album catalog"
         );
-        for collection in snapshot.collections.iter().filter(|c| c.can_browse) {
-            let mut cursor = None;
-            let mut seen = BTreeSet::new();
-            loop {
-                check(cancelled)?;
-                let page = remote_read(
-                    cancelled,
-                    client.lists(
-                        collection.id,
-                        &api::CollectionListsQuery {
-                            search: None,
-                            cursor,
-                            limit: Some(100),
-                        },
-                    ),
-                )
-                .await?;
-                for list in page
-                    .items
-                    .into_iter()
-                    .filter(|l| l.kind == ids::CollectionListKind::MusicTracks)
-                {
-                    let cached = previous.as_ref().and_then(|p| {
-                        p.lists
-                            .iter()
-                            .find(|l| l.list.id == list.id && l.list.revision == list.revision)
-                    });
-                    snapshot
-                        .lists
-                        .push(cached.cloned().unwrap_or(api::CollectionListView {
-                            list,
-                            entries: ids::Page {
-                                items: Vec::new(),
-                                next_cursor: None,
+        if !snapshot.summaries_pending || fetch_lists_when_pending {
+            for collection in snapshot.collections.iter().filter(|c| c.can_browse) {
+                let mut cursor = None;
+                let mut seen = BTreeSet::new();
+                loop {
+                    check(cancelled)?;
+                    let page = remote_read(
+                        cancelled,
+                        client.lists(
+                            collection.id,
+                            &api::CollectionListsQuery {
+                                search: None,
+                                cursor,
+                                limit: Some(100),
                             },
-                        }));
-                }
-                cursor = page.next_cursor.map(|c| c.parse()).transpose()?;
-                if let Some(c) = &cursor {
-                    anyhow::ensure!(
-                        seen.insert(*c) && seen.len() <= 10000,
-                        "Invalid list pagination"
-                    );
-                } else {
-                    break;
+                        ),
+                    )
+                    .await?;
+                    for list in page
+                        .items
+                        .into_iter()
+                        .filter(|l| l.kind == ids::CollectionListKind::MusicTracks)
+                    {
+                        let cached = previous.as_ref().and_then(|p| {
+                            p.lists
+                                .iter()
+                                .find(|l| l.list.id == list.id && l.list.revision == list.revision)
+                        });
+                        snapshot
+                            .lists
+                            .push(cached.cloned().unwrap_or(api::CollectionListView {
+                                list,
+                                entries: ids::Page {
+                                    items: Vec::new(),
+                                    next_cursor: None,
+                                },
+                            }));
+                    }
+                    cursor = page.next_cursor.map(|c| c.parse()).transpose()?;
+                    if let Some(c) = &cursor {
+                        anyhow::ensure!(
+                            seen.insert(*c) && seen.len() <= 10000,
+                            "Invalid list pagination"
+                        );
+                    } else {
+                        break;
+                    }
                 }
             }
+        } else if let Some(prev) = previous {
+            snapshot.lists = prev.lists;
         }
         check(cancelled)?;
         self.commit_refresh(key, epoch, snapshot, cancelled)
@@ -1180,7 +1380,7 @@ impl Adapter {
         item: ids::ItemId,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Album> {
-        let client = self.client(key)?;
+        let client = self.cached_client(key)?;
         let started = std::time::Instant::now();
         let summary = loop {
             let summary = remote_read(cancelled, client.track_summary(item)).await?;
@@ -1314,7 +1514,7 @@ impl Adapter {
             .position(|l| l.list.id == list)
             .context("List unavailable")?;
         let original_revision = snapshot.lists[index].list.revision;
-        let client = self.client(key)?;
+        let client = self.cached_client(key)?;
         let value = remote_read(
             cancelled,
             client.list_snapshot(snapshot.lists[index].list.collection_id, list),
@@ -1352,7 +1552,7 @@ impl Adapter {
     }
     pub async fn submit(&self, command: ListCommand) -> Result<api::CollectionListSummary> {
         self.put("command", &command.receipt, &command)?;
-        let client = self.client(command.key)?;
+        let client = self.cached_client(command.key)?;
         let result = if let Some(create) = &command.create {
             client
                 .create_list(command.collection, create, &command.receipt)
@@ -1412,7 +1612,7 @@ impl Adapter {
         let Ok(remote) = parse_remote(track) else {
             return false;
         };
-        self.client(remote.key).is_ok()
+        self.cached_client(remote.key).is_ok()
             && playback::online_availability(&remote) == amp_core::Availability::Available
     }
     pub fn downloads(&self) -> Result<Vec<Download>> {
@@ -1615,7 +1815,7 @@ impl Adapter {
         }
         let temp = self.root.join("audio").join(format!("{id}.part"));
         let result = (|| -> Result<()> {
-            let client = self.client(remote.key)?;
+            let client = self.cached_client(remote.key)?;
             let api::MusicTrackAvailabilityState::Available {
                 representation_id,
                 file_index,
@@ -1888,7 +2088,7 @@ impl amp_audio::MediaResolver for Adapter {
         // The shared client prefers pinned private media, then advertised direct
         // HTTPS with scoped grants. It owns retries and public fallback policy;
         // the enrolled account and offline-cache identity stay unchanged.
-        let client = self.client(remote.key)?;
+        let client = self.cached_client(remote.key)?;
         let audio = remote
             .audio
             .as_ref()

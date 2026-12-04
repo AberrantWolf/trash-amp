@@ -86,9 +86,7 @@ impl SourceProvider for Adapter {
         publish: &dyn Fn(ExternalCatalog),
     ) -> Result<ExternalCatalog> {
         let key = key(self, source)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = crate::runtime()?;
         let snapshot =
             runtime.block_on(self.refresh_catalog(key, cancelled, progress, &|snapshot| {
                 if let Ok(data) = catalog(self, key, Some(snapshot.clone()), true) {
@@ -106,10 +104,7 @@ impl SourceProvider for Adapter {
     ) -> Result<Option<Library>> {
         let key = key(self, id)?;
         let collection = scope.map(str::parse).transpose()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime
+        crate::runtime()?
             .block_on(self.search_tracks_in_collection(key, query, collection, cancelled))
             .map(Some)
     }
@@ -130,10 +125,7 @@ impl SourceProvider for Adapter {
         publish: &dyn Fn(BTreeMap<String, String>),
     ) -> Result<Option<BTreeMap<String, String>>> {
         let key = key(self, &data.source)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime
+        crate::runtime()?
             .block_on(self.refresh_artwork_incremental(key, cancelled, publish))
             .map(Some)
     }
@@ -160,10 +152,8 @@ impl SourceProvider for Adapter {
         {
             return catalog(self, key, self.snapshot(key)?, false);
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let snapshot = runtime.block_on(self.refresh_with_progress(key, cancelled, progress))?;
+        let snapshot =
+            crate::runtime()?.block_on(self.refresh_with_progress(key, cancelled, progress))?;
         catalog(self, key, Some(snapshot), true)
     }
 }
@@ -195,7 +185,7 @@ impl Adapter {
         scope: Option<ids::CollectionId>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Library> {
-        let client = self.client(key)?;
+        let client = self.cached_client(key)?;
         let snapshot = self.display_snapshot(key)?.context("Library unavailable")?;
         let mut result = Library {
             id: connection_id(key),
@@ -285,11 +275,46 @@ impl Adapter {
         cancelled: &dyn Fn() -> bool,
         publish: &dyn Fn(BTreeMap<String, String>),
     ) -> Result<BTreeMap<String, String>> {
+        const ARTWORK_BATCH: usize = 16;
+        const ARTWORK_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
         let snapshot = self.snapshot(key)?.context("Library unavailable")?;
+        let mut client: Option<Arc<EnrolledClient>> = None;
         let mut failures = 0;
         let mut first_failure = None;
+        let mut pending: Vec<(String, String)> = Vec::new();
+        let mut published_any = false;
+        let mut last_flush = std::time::Instant::now();
+        let flush = |pending: &mut Vec<(String, String)>,
+                     published_any: &mut bool,
+                     last_flush: &mut std::time::Instant,
+                     allow_publish: bool|
+         -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let batch = std::mem::take(pending);
+            // Commit downloaded covers to SQLite so cancellation or a later
+            // failed cover cannot discard already downloaded artwork.
+            let latest = self.update_snapshot(key, |latest| {
+                for (id, path) in &batch {
+                    if latest.artwork_descriptors.get(id) == snapshot.artwork_descriptors.get(id) {
+                        latest.artwork.insert(id.clone(), path.clone());
+                    }
+                }
+                Ok(())
+            })?;
+            *published_any = true;
+            *last_flush = std::time::Instant::now();
+            if allow_publish && !cancelled() {
+                publish(latest.artwork);
+            }
+            Ok(())
+        };
         for (id, (collection, asset, revision)) in &snapshot.artwork_descriptors {
-            check(cancelled)?;
+            if cancelled() {
+                flush(&mut pending, &mut published_any, &mut last_flush, false)?;
+                bail!("Cancelled");
+            }
             if snapshot
                 .artwork
                 .get(id)
@@ -297,14 +322,20 @@ impl Adapter {
             {
                 continue;
             }
+            let active_client = match &client {
+                Some(c) => c,
+                None => client.insert(self.cached_client(key)?),
+            };
             let result = remote_read(
                 cancelled,
-                self.client(key)?
-                    .thumbnail_at(*collection, *asset, Some(*revision)),
+                active_client.thumbnail_at(*collection, *asset, Some(*revision)),
             )
             .await;
             if let Ok(bytes) = result {
-                check(cancelled)?;
+                if cancelled() {
+                    flush(&mut pending, &mut published_any, &mut last_flush, false)?;
+                    bail!("Cancelled");
+                }
                 let filename = hex::encode(Sha256::digest(
                     format!("{}/{collection}/{asset}/{}", connection_id(key), revision.0)
                         .as_bytes(),
@@ -312,19 +343,13 @@ impl Adapter {
                 let path = self.root.join("art").join(filename);
                 self.prune_artwork(bytes.len() as u64)?;
                 std::fs::write(&path, bytes)?;
-                // Commit each success before publication. Cancellation or a later
-                // failed cover cannot discard already downloaded artwork.
-                let latest = self.update_snapshot(key, |latest| {
-                    check(cancelled)?;
-                    if latest.artwork_descriptors.get(id) == snapshot.artwork_descriptors.get(id) {
-                        latest
-                            .artwork
-                            .insert(id.clone(), path.to_string_lossy().into_owned());
-                    }
-                    Ok(())
-                })?;
-                check(cancelled)?;
-                publish(latest.artwork);
+                pending.push((id.clone(), path.to_string_lossy().into_owned()));
+                if !published_any
+                    || pending.len() >= ARTWORK_BATCH
+                    || last_flush.elapsed() >= ARTWORK_FLUSH_INTERVAL
+                {
+                    flush(&mut pending, &mut published_any, &mut last_flush, true)?;
+                }
             } else {
                 failures += 1;
                 if first_failure.is_none() {
@@ -332,6 +357,7 @@ impl Adapter {
                 }
             }
         }
+        flush(&mut pending, &mut published_any, &mut last_flush, true)?;
         check(cancelled)?;
         if failures > 0 {
             bail!(
