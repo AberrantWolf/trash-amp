@@ -124,7 +124,19 @@ const INITIAL_CHUNK: u64 = 64 * 1024;
 
 impl Adapter {
     pub fn playback_format(&self) -> Result<PlaybackFormat> {
-        Ok(self.get("settings", "playback-format")?.unwrap_or_default())
+        let version = {
+            let cache = self.playback_format_cache.lock().unwrap();
+            if let Some(cached) = cache.1 {
+                return Ok(cached);
+            }
+            cache.0
+        };
+        let format = self.get("settings", "playback-format")?.unwrap_or_default();
+        let mut cache = self.playback_format_cache.lock().unwrap();
+        if cache.0 == version {
+            cache.1 = Some(format);
+        }
+        Ok(format)
     }
 
     pub fn set_playback_format(&self, format: PlaybackFormat) -> Result<()> {
@@ -134,7 +146,11 @@ impl Adapter {
                 "Enter an Opus bitrate from 6 to 256 kbps"
             );
         }
-        self.put("settings", "playback-format", &format)
+        self.put("settings", "playback-format", &format)?;
+        let mut cache = self.playback_format_cache.lock().unwrap();
+        cache.0 = cache.0.wrapping_add(1);
+        cache.1 = Some(format);
+        Ok(())
     }
 
     pub(super) fn open_stream(
@@ -143,19 +159,27 @@ impl Adapter {
         format: PlaybackFormat,
         position: Duration,
     ) -> Result<Option<MediaInput>> {
+        let total_started = std::time::Instant::now();
         let saved = remote.audio.as_ref().is_some_and(|audio| {
             matches!(
                 audio.state,
                 api::MusicTrackAvailabilityState::Available { .. }
             )
         });
+        let client_started = std::time::Instant::now();
         let client = self.cached_client(remote.key)?;
+        let client_ms = client_started.elapsed().as_millis();
         let runtime = crate::runtime()?;
         let cancellation = self.media_cancellation(remote.key);
         let result = runtime.block_on(cancellable(&cancellation, async {
+            let routes_started = std::time::Instant::now();
+            let mut routes_cached = false;
             let descriptor = if let Some(cached) = self.cached_routes(remote.key) {
                 match cached {
-                    Some(descriptor) => descriptor,
+                    Some(descriptor) => {
+                        routes_cached = true;
+                        descriptor
+                    }
                     None if saved => return Ok(None),
                     None => {
                         let routes = respond(async {
@@ -188,6 +212,7 @@ impl Adapter {
                 self.cache_routes(remote.key, Some(descriptor.clone()));
                 descriptor
             };
+            let routes_ms = routes_started.elapsed().as_millis();
             if !descriptor.remote_media_allowed {
                 if saved {
                     return Ok(None);
@@ -231,7 +256,9 @@ impl Adapter {
             if position.is_zero() || format == PlaybackFormat::Original {
                 request = request.header(header::RANGE, format!("bytes=0-{}", INITIAL_CHUNK - 1));
             }
+            let response_started = std::time::Instant::now();
             let response = respond(async { Ok(request.send().await?) }).await?;
+            let response_ms = response_started.elapsed().as_millis();
             // Older servers either lack this endpoint or reject the mode query.
             // Application errors on the current route use Collector's JSON envelope.
             let content_type = header_text(response.headers(), header::CONTENT_TYPE);
@@ -257,6 +284,7 @@ impl Adapter {
                     .context("Collector did not report the audio format")?
                     .to_owned();
                 let wanted = usize::try_from(end + 1).context("Initial audio range too large")?;
+                let body_started = std::time::Instant::now();
                 let mut initial = Vec::with_capacity(wanted);
                 while let Some(chunk) = idle(async { Ok(response.chunk().await?) }).await? {
                     anyhow::ensure!(
@@ -272,6 +300,11 @@ impl Adapter {
                     )
                     .into());
                 }
+                log::info!(
+                    "collector stream open: mode={mode} status=206 type={media_type} client={client_ms}ms routes={routes_ms}ms(cached={routes_cached}) ttfb={response_ms}ms initial_body={}ms({wanted}B) total={}ms",
+                    body_started.elapsed().as_millis(),
+                    total_started.elapsed().as_millis()
+                );
                 return Ok(Some(OpenedStream::InitialRange {
                     url,
                     media_type,
@@ -283,6 +316,11 @@ impl Adapter {
             anyhow::ensure!(
                 response.status() == StatusCode::OK,
                 "Unexpected Collector playback response"
+            );
+            log::info!(
+                "collector stream open: mode={mode} status=200 accept_ranges={} type={} client={client_ms}ms routes={routes_ms}ms(cached={routes_cached}) ttfb={response_ms}ms",
+                header_text(response.headers(), header::ACCEPT_RANGES).unwrap_or("none"),
+                header_text(response.headers(), header::CONTENT_TYPE).unwrap_or("unknown"),
             );
             Ok(Some(OpenedStream::Response { url, response }))
         }));
@@ -316,7 +354,8 @@ impl Adapter {
                     etag,
                     length,
                     position: 0,
-                    range: Some((0, io::Cursor::new(initial))),
+                    initial: Some(initial),
+                    range: None,
                 };
                 Ok(Some(MediaInput::Encoded(ByteSource::new(file, hint))))
             }
@@ -330,10 +369,16 @@ impl Adapter {
                 if header_text(headers, header::ACCEPT_RANGES) != Some("bytes") {
                     let codec =
                         sequential_codec.context("Collector returned audio without byte ranges")?;
-                    return Ok(Some(MediaInput::Streamed(Box::new(StreamDecoder::open(
-                        HttpStream::new(connection, response),
-                        codec,
-                    )?))));
+                    let media_type = media_type.to_owned();
+                    let probe_started = std::time::Instant::now();
+                    let decoder =
+                        StreamDecoder::open(HttpStream::new(connection, response), codec)?;
+                    log::info!(
+                        "collector live stream probed: type={media_type} probe={}ms total={}ms",
+                        probe_started.elapsed().as_millis(),
+                        total_started.elapsed().as_millis()
+                    );
+                    return Ok(Some(MediaInput::Streamed(Box::new(decoder))));
                 }
 
                 let length = header_text(headers, header::CONTENT_LENGTH)
@@ -355,6 +400,7 @@ impl Adapter {
                     etag,
                     length,
                     position: 0,
+                    initial: None,
                     range: None,
                 };
                 // AudioDecoder seeks every format, and detects Opus in .ogg from its header.
@@ -495,6 +541,22 @@ fn header_text(headers: &header::HeaderMap, name: header::HeaderName) -> Option<
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
+/// Window fetched when probing near EOF (covers MP3 APE/ID3v1 footers and a
+/// full 65,307-byte Ogg page in a single HTTP range request).
+const TAIL_WINDOW: u64 = 68 * 1024;
+const RANGE_CHUNK: u64 = 256 * 1024;
+
+fn range_window(position: u64, length: u64) -> (u64, u64) {
+    let remaining = length.saturating_sub(position);
+    let start = if position > 0 && remaining <= TAIL_WINDOW {
+        length.saturating_sub(TAIL_WINDOW)
+    } else {
+        position
+    };
+    let end = start.saturating_add(RANGE_CHUNK - 1).min(length - 1);
+    (start, end)
+}
+
 struct HttpFile {
     connection: PlaybackConnection,
     url: Url,
@@ -502,7 +564,10 @@ struct HttpFile {
     etag: String,
     length: u64,
     position: u64,
-    range: Option<(u64, io::Cursor<Vec<u8>>)>,
+    /// Pinned `0..initial.len()` header chunk from the initial 206 response so
+    /// EOF suffix/page probes do not evict the start of the file.
+    initial: Option<Vec<u8>>,
+    range: Option<(u64, Vec<u8>)>,
 }
 
 impl Read for HttpFile {
@@ -513,14 +578,24 @@ impl Read for HttpFile {
         if output.is_empty() || self.position >= self.length {
             return Ok(0);
         }
-        if !self.range.as_ref().is_some_and(|(start, buffer)| {
-            (*start..*start + buffer.get_ref().len() as u64).contains(&self.position)
+        if let Some(initial) = &self.initial
+            && self.position < initial.len() as u64
+        {
+            let slice = &initial[self.position as usize..];
+            let count = slice.len().min(output.len());
+            output[..count].copy_from_slice(&slice[..count]);
+            self.position += count as u64;
+            return Ok(count);
+        }
+        if !self.range.as_ref().is_some_and(|(start, bytes)| {
+            (*start..*start + bytes.len() as u64).contains(&self.position)
         }) {
             self.fetch_range()?;
         }
-        let (start, buffer) = self.range.as_mut().expect("range loaded");
-        buffer.set_position(self.position - *start);
-        let count = buffer.read(output)?;
+        let (start, bytes) = self.range.as_ref().expect("range loaded");
+        let slice = &bytes[(self.position - *start) as usize..];
+        let count = slice.len().min(output.len());
+        output[..count].copy_from_slice(&slice[..count]);
         self.position += count as u64;
         Ok(count)
     }
@@ -541,9 +616,8 @@ impl Seek for HttpFile {
 
 impl HttpFile {
     fn fetch_range(&mut self) -> io::Result<()> {
-        const CHUNK: u64 = 256 * 1024;
-        let start = self.position;
-        let end = start.saturating_add(CHUNK - 1).min(self.length - 1);
+        let started = std::time::Instant::now();
+        let (start, end) = range_window(self.position, self.length);
         let expected_range = format!("bytes {start}-{end}/{}", self.length);
         let wanted = (end - start + 1) as usize;
         let bytes = self
@@ -585,7 +659,12 @@ impl HttpFile {
                 Ok(bytes)
             }))
             .map_err(io::Error::other)?;
-        self.range = Some((start, io::Cursor::new(bytes)));
+        log::debug!(
+            "collector http range bytes={start}-{end}/{} ({wanted} B) in {}ms",
+            self.length,
+            started.elapsed().as_millis()
+        );
+        self.range = Some((start, bytes));
         Ok(())
     }
 }
@@ -740,5 +819,22 @@ mod tests {
         assert_eq!(parse_initial_content_range("bytes 0-65536/1048576"), None);
         assert_eq!(parse_initial_content_range("bytes 0-100/100"), None);
         assert_eq!(parse_initial_content_range("bytes 0-0/0"), None);
+    }
+
+    #[test]
+    fn range_window_coalesces_tail_probes_without_changing_forward_reads() {
+        let len = 5_000_000;
+        // Normal forward reads advance from the requested position.
+        assert_eq!(range_window(0, len), (0, RANGE_CHUNK - 1));
+        assert_eq!(
+            range_window(65_536, len),
+            (65_536, 65_536 + RANGE_CHUNK - 1)
+        );
+        // EOF suffix probes (APE at end-32, ID3v1 at end-128, Ogg tail at end-65307)
+        // all map to the same trailing window so only one HTTP range request is needed.
+        let tail_start = len - TAIL_WINDOW;
+        assert_eq!(range_window(len - 32, len), (tail_start, len - 1));
+        assert_eq!(range_window(len - 128, len), (tail_start, len - 1));
+        assert_eq!(range_window(len - 65_307, len), (tail_start, len - 1));
     }
 }

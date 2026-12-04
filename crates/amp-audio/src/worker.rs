@@ -77,6 +77,7 @@ pub(super) fn run<B: Backend>(
     let mut resume_buffer = VecDeque::<Frame>::new();
     let mut paused_output = false;
     let mut reconnect: Option<Reconnect> = None;
+    let mut startup_at: Option<Instant> = None;
     while !shared.shutdown.load(Ordering::Relaxed) {
         let now = Instant::now();
         let lost = output.as_ref().is_some_and(|current| {
@@ -120,8 +121,15 @@ pub(super) fn run<B: Backend>(
             && (shared.playing.load(Ordering::Relaxed) || !backend.release_when_paused())
         {
             next_retry = now + RETRY_INTERVAL;
+            let open_started = Instant::now();
             match backend.open(shared.clone()) {
                 Ok(mut current) => {
+                    log::info!(
+                        "audio output opened: rate={} resumed={} in {}ms",
+                        current.rate,
+                        paused_output,
+                        open_started.elapsed().as_millis()
+                    );
                     if paused_output
                         && rate == current.rate
                         && resume_buffer.len() <= current.producer.slots()
@@ -370,6 +378,11 @@ pub(super) fn run<B: Backend>(
                 exhausted = index >= tracks.len();
                 if exhausted {
                     shared.playing.store(false, Ordering::Relaxed);
+                    startup_at = None;
+                } else if shared.playing.load(Ordering::Relaxed) {
+                    startup_at = Some(Instant::now());
+                } else {
+                    startup_at = None;
                 }
             }
             if let Some(sequence) = replaced {
@@ -398,12 +411,19 @@ pub(super) fn run<B: Backend>(
         };
         let playing = shared.playing.load(Ordering::Relaxed);
         if current.running != playing {
+            let toggle_started = Instant::now();
             if let Err(error) = backend.set_playing(&mut current.stream, playing) {
                 current.health.failed.store(true, Ordering::Release);
                 let _ = errors.send(PlayerEvent::PlaybackError(format!(
                     "Cannot change audio output playback: {error:#}"
                 )));
                 continue;
+            }
+            if playing {
+                log::info!(
+                    "audio output started in {}ms",
+                    toggle_started.elapsed().as_millis()
+                );
             }
             current.running = playing;
             // A deliberate pause is not a stalled device. Give a resumed stream
@@ -472,8 +492,15 @@ pub(super) fn run<B: Backend>(
             }
             if let Some(track) = tracks.get(index) {
                 reader_revision = input_revision;
+                let open_started = Instant::now();
                 match Converted::new(track, position, rate, resolver.as_deref()) {
                     Ok(r) => {
+                        log::info!(
+                            "track reader ready: index={} resampled={} in {}ms",
+                            index,
+                            r.resampler.is_some(),
+                            open_started.elapsed().as_millis()
+                        );
                         if failed_tracks.contains(&track.id) {
                             failed_tracks.retain(|id| id != &track.id);
                             let _ = errors.send(PlayerEvent::TrackPlayable {
@@ -531,8 +558,19 @@ pub(super) fn run<B: Backend>(
         if pending.is_none()
             && let Some(r) = reader.as_mut()
         {
+            let decode_started = startup_at.map(|_| Instant::now());
             match r.next() {
                 Ok(Some(samples)) => {
+                    if let (Some(started), Some(decode_started)) =
+                        (startup_at.take(), decode_started)
+                    {
+                        log::info!(
+                            "first audio frame ready: index={} first_decode={}ms total_startup={}ms",
+                            index,
+                            decode_started.elapsed().as_millis(),
+                            started.elapsed().as_millis()
+                        );
+                    }
                     // A reopen only counts once audio flows again, so a flapping
                     // connection keeps backing off instead of restarting at once.
                     if reconnect.take().is_some() {

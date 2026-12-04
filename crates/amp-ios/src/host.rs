@@ -181,6 +181,7 @@ pub fn run() -> anyhow::Result<()> {
         .firstObject()
         .context("Application Support directory unavailable")?;
     let data_dir = PathBuf::from(root.to_string()).join("TrashAmp");
+    let _ = amp_app::logging::init(&data_dir.join("logs"));
     let credentials = Arc::new(crate::credentials::Credentials);
     let collector =
         amp_collector::Adapter::with_credentials(&data_dir.join("collector"), credentials.clone())?;

@@ -239,11 +239,18 @@ pub struct ListCommand {
 }
 type LoadedAlbumTracks = BTreeMap<(ConnectionKey, String), (String, Vec<Track>)>;
 const RENEWAL_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(600);
-const PLAYBACK_ROUTES_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const PLAYBACK_ROUTES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 struct CachedRoutes {
     fetched_at: std::time::Instant,
     descriptor: Option<api::LocalPlaybackDescriptor>,
+}
+
+#[derive(Default)]
+struct RouteSlot {
+    version: u64,
+    warming: bool,
+    cached: Option<CachedRoutes>,
 }
 
 #[derive(Default)]
@@ -266,7 +273,9 @@ pub struct Adapter {
     download_token: Mutex<Option<MediaCancellation>>,
     renewals: Mutex<BTreeMap<ConnectionKey, Arc<RenewalGate>>>,
     clients: Mutex<HashMap<(ConnectionKey, tokio::runtime::Id), Arc<EnrolledClient>>>,
-    routes: Mutex<BTreeMap<ConnectionKey, CachedRoutes>>,
+    routes: Arc<Mutex<BTreeMap<ConnectionKey, RouteSlot>>>,
+    playback_format_cache: Mutex<(u64, Option<PlaybackFormat>)>,
+    completed_downloads_cache: Mutex<(u64, Option<Vec<Download>>)>,
 }
 impl amp_app::downloads::Backend for Adapter {
     fn pending(&self) -> Result<Vec<Track>> {
@@ -358,11 +367,28 @@ impl Adapter {
             download_token: Mutex::new(None),
             renewals: Mutex::new(BTreeMap::new()),
             clients: Mutex::new(HashMap::new()),
-            routes: Mutex::new(BTreeMap::new()),
+            routes: Arc::new(Mutex::new(BTreeMap::new())),
+            playback_format_cache: Mutex::new((0, None)),
+            completed_downloads_cache: Mutex::new((0, None)),
         }))
+    }
+    fn invalidate_downloads_cache(&self) {
+        let mut cache = self.completed_downloads_cache.lock().unwrap();
+        cache.0 = cache.0.wrapping_add(1);
+        cache.1 = None;
+    }
+    fn invalidate_playback_format_cache(&self) {
+        let mut cache = self.playback_format_cache.lock().unwrap();
+        cache.0 = cache.0.wrapping_add(1);
+        cache.1 = None;
     }
     fn put(&self, kind: &str, id: &str, value: &impl Serialize) -> Result<()> {
         self.db.lock().unwrap().execute("INSERT INTO records VALUES (?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value", params![kind,id,serde_json::to_string(value)?])?;
+        if kind == "download" {
+            self.invalidate_downloads_cache();
+        } else if kind == "settings" && id == "playback-format" {
+            self.invalidate_playback_format_cache();
+        }
         Ok(())
     }
     fn commit_refresh(
@@ -580,14 +606,14 @@ impl Adapter {
         )?;
         self.renewals.lock().unwrap().remove(&key);
         self.clients.lock().unwrap().retain(|(k, _), _| *k != key);
-        self.routes.lock().unwrap().remove(&key);
+        self.invalidate_routes(key);
         Ok(key)
     }
     pub fn remove(&self, key: ConnectionKey) -> Result<()> {
         self.secrets.remove(key)?;
         self.renewals.lock().unwrap().remove(&key);
         self.clients.lock().unwrap().retain(|(k, _), _| *k != key);
-        self.routes.lock().unwrap().remove(&key);
+        self.invalidate_routes(key);
         for (connection, token) in self.media.lock().unwrap().iter() {
             if *connection == key {
                 token.cancel()
@@ -626,6 +652,7 @@ impl Adapter {
         let routes = self.routes.lock().unwrap();
         routes
             .get(&key)
+            .and_then(|slot| slot.cached.as_ref())
             .filter(|entry| entry.fetched_at.elapsed() < PLAYBACK_ROUTES_TTL)
             .map(|entry| entry.descriptor.clone())
     }
@@ -634,16 +661,102 @@ impl Adapter {
         key: ConnectionKey,
         descriptor: Option<api::LocalPlaybackDescriptor>,
     ) {
-        self.routes.lock().unwrap().insert(
-            key,
-            CachedRoutes {
-                fetched_at: std::time::Instant::now(),
-                descriptor,
-            },
-        );
+        let mut routes = self.routes.lock().unwrap();
+        let slot = routes.entry(key).or_default();
+        slot.version = slot.version.wrapping_add(1);
+        slot.cached = Some(CachedRoutes {
+            fetched_at: std::time::Instant::now(),
+            descriptor,
+        });
     }
     pub(crate) fn invalidate_routes(&self, key: ConnectionKey) {
-        self.routes.lock().unwrap().remove(&key);
+        let mut routes = self.routes.lock().unwrap();
+        let slot = routes.entry(key).or_default();
+        slot.version = slot.version.wrapping_add(1);
+        slot.cached = None;
+    }
+    /// Spawn a best-effort background warm of `/api/v1/playback/routes` so first
+    /// playback does not pay a serial round-trip, without ever blocking refresh,
+    /// album opening, or cancellation. Version-fenced so a late response cannot
+    /// resurrect routes invalidated by a playback error or credential change.
+    fn spawn_warm_playback_routes(&self, key: ConnectionKey, client: &Arc<EnrolledClient>) {
+        let expected_version = {
+            let mut routes = self.routes.lock().unwrap();
+            let slot = routes.entry(key).or_default();
+            if slot.warming
+                || slot
+                    .cached
+                    .as_ref()
+                    .is_some_and(|entry| entry.fetched_at.elapsed() < PLAYBACK_ROUTES_TTL)
+            {
+                return;
+            }
+            slot.warming = true;
+            slot.version
+        };
+        let routes = Arc::clone(&self.routes);
+        let client = Arc::clone(client);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            if let Some(slot) = routes.lock().unwrap().get_mut(&key) {
+                slot.warming = false;
+            }
+            return;
+        };
+        handle.spawn(async move {
+            struct WarmGuard {
+                routes: Arc<Mutex<BTreeMap<ConnectionKey, RouteSlot>>>,
+                key: ConnectionKey,
+            }
+            impl Drop for WarmGuard {
+                fn drop(&mut self) {
+                    if let Some(slot) = self.routes.lock().unwrap().get_mut(&self.key) {
+                        slot.warming = false;
+                    }
+                }
+            }
+            let _guard = WarmGuard {
+                routes: Arc::clone(&routes),
+                key,
+            };
+            let Ok(url) = client.api_url("api/v1/playback/routes") else {
+                return;
+            };
+            let Ok(request) = client.get(url) else {
+                return;
+            };
+            let started = std::time::Instant::now();
+            let fetched =
+                match tokio::time::timeout(std::time::Duration::from_secs(5), request.send()).await
+                {
+                    Ok(Ok(response)) if response.status() == reqwest::StatusCode::NOT_FOUND => {
+                        Some(None)
+                    }
+                    Ok(Ok(response)) => tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        playback::playback_descriptor(response, key),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(Some),
+                    _ => None,
+                };
+            if let Some(descriptor) = fetched {
+                let mut map = routes.lock().unwrap();
+                if let Some(slot) = map.get_mut(&key)
+                    && slot.version == expected_version
+                {
+                    slot.cached = Some(CachedRoutes {
+                        fetched_at: std::time::Instant::now(),
+                        descriptor,
+                    });
+                    log::debug!(
+                        "collector warmed playback routes in {}ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+            }
+        });
     }
     /// Return the saved server URL and, for pinned LAN servers, the saved pairing JSON
     /// so the UI can re-enroll an expired or revoked connection in one step.
@@ -734,7 +847,7 @@ impl Adapter {
                 });
                 if stale {
                     self.clients.lock().unwrap().retain(|(k, _), _| *k != key);
-                    self.routes.lock().unwrap().remove(&key);
+                    self.invalidate_routes(key);
                 }
                 let remaining = credential.expires_at.timestamp() - now() as i64;
                 if remaining <= 0 {
@@ -744,7 +857,7 @@ impl Adapter {
             }
             Ok(None) | Err(_) => {
                 self.clients.lock().unwrap().retain(|(k, _), _| *k != key);
-                self.routes.lock().unwrap().remove(&key);
+                self.invalidate_routes(key);
                 return (ConnectionState::Disconnected, None);
             }
         };
@@ -1030,6 +1143,7 @@ impl Adapter {
             Err(_) => {}
         }
         check(cancelled)?;
+        self.spawn_warm_playback_routes(key, &client);
         let collections = remote_read(cancelled, client.collections()).await?;
         Ok((client, collections))
     }
@@ -1381,6 +1495,7 @@ impl Adapter {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Album> {
         let client = self.cached_client(key)?;
+        self.spawn_warm_playback_routes(key, &client);
         let started = std::time::Instant::now();
         let summary = loop {
             let summary = remote_read(cancelled, client.track_summary(item)).await?;
@@ -1590,14 +1705,32 @@ impl Adapter {
             .collect())
     }
     fn retained_download(&self, remote: &RemoteTrack) -> Result<Option<Download>> {
-        Ok(self.downloads()?.into_iter().find(|d| {
+        let matches = |d: &Download| {
             d.status == DownloadStatus::Complete
                 && d.remote.key == remote.key
                 && d.remote.collection == remote.collection
                 && d.remote.capture == remote.capture
                 && d.remote.source == remote.source
                 && d.remote.position == remote.position
-        }))
+        };
+        let version = {
+            let cache = self.completed_downloads_cache.lock().unwrap();
+            if let Some(cached) = cache.1.as_ref() {
+                return Ok(cached.iter().find(|d| matches(d)).cloned());
+            }
+            cache.0
+        };
+        let completed: Vec<Download> = self
+            .downloads()?
+            .into_iter()
+            .filter(|d| d.status == DownloadStatus::Complete)
+            .collect();
+        let found = completed.iter().find(|d| matches(d)).cloned();
+        let mut cache = self.completed_downloads_cache.lock().unwrap();
+        if cache.0 == version {
+            cache.1 = Some(completed);
+        }
+        Ok(found)
     }
     pub fn downloaded(&self, track: &Track) -> bool {
         parse_remote(track)
@@ -1655,6 +1788,7 @@ impl Adapter {
             )?;
         }
         transaction.commit()?;
+        self.invalidate_downloads_cache();
         Ok(())
     }
     pub fn reset_download_cancel(&self) {
@@ -1743,6 +1877,7 @@ impl Adapter {
             bail!("Insufficient free disk space; leave at least 256 MiB available")
         }
         transaction.commit()?;
+        self.invalidate_downloads_cache();
         Ok(())
     }
     pub fn download(&self, track: Track) -> Result<()> {
@@ -1895,6 +2030,8 @@ impl Adapter {
             let _ = std::fs::remove_file(self.root.join("audio").join(&record.id));
         }
         db.execute("INSERT INTO records VALUES ('download',?1,?2) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value",params![record.id,serde_json::to_string(&record)?])?;
+        drop(db);
+        self.invalidate_downloads_cache();
         result
     }
     pub fn remove_download(&self, track: &Track) -> Result<()> {
@@ -1921,6 +2058,7 @@ impl Adapter {
             .lock()
             .unwrap()
             .execute("DELETE FROM records WHERE kind='download' AND id=?", [id])?;
+        self.invalidate_downloads_cache();
         self.notify_availability(key);
         Ok(())
     }

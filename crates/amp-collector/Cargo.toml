@@ -8,6 +8,7 @@ amp-app.workspace = true
 amp-core.workspace = true
 amp-audio.workspace = true
 anyhow.workspace = true
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 collector-client = { git = "https://github.com/AberrantWolf/junk-collector", rev = "10c88e8c7f80f3a37ecf896178302e67207ecbdd" }

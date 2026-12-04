@@ -4,7 +4,7 @@ pub mod browse;
 pub mod catalog;
 pub mod downloads;
 pub mod files;
-
+pub mod logging;
 pub mod sources;
 
 use amp_audio::{MediaResolver, OutputState, Player, PlayerEvent};
@@ -878,10 +878,16 @@ impl Worker {
     fn ensure_engine(&mut self) -> Result<()> {
         (self.prepare)()?;
         if self.engine.is_none() {
+            let started = std::time::Instant::now();
             let engine = (self.factory)(self.resolver.clone(), self.buffer_seconds)?;
             engine.set_processing(self.processing);
             *self.render_pause.write().unwrap() = engine.render_pause();
             self.engine = Some(engine);
+            log::info!(
+                "playback engine initialized in {}ms (buffer={}s)",
+                started.elapsed().as_millis(),
+                self.buffer_seconds
+            );
         }
         Ok(())
     }
@@ -950,6 +956,12 @@ impl Worker {
         if tracks.is_empty() || start >= tracks.len() {
             bail!("Choose a playable track");
         }
+        log::info!(
+            "playback replace requested: tracks={} start={} engine_ready={}",
+            tracks.len(),
+            start,
+            self.engine.is_some()
+        );
         self.ensure_engine()?;
         self.expected_sequence = self.engine.as_ref().unwrap().play(tracks.clone(), start);
         self.unplayable.clear();
